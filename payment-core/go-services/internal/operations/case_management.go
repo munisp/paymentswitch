@@ -726,7 +726,80 @@ func NewKillSwitchService(db *sql.DB) *KillSwitchService {
 		rollouts: make(map[string]*StagedRollout),
 	}
 	svc.initializeDefaultSwitches()
+	// Hydrate persisted switch/rollout state so a restart never silently
+	// re-enables a component that ops deliberately killed.
+	if db != nil {
+		if err := svc.ensureOpsTables(context.Background()); err != nil {
+			panic(fmt.Sprintf("kill switch persistence unavailable: %v", err))
+		}
+		if err := svc.loadPersistedState(context.Background()); err != nil {
+			panic(fmt.Sprintf("kill switch state hydration failed: %v", err))
+		}
+	}
 	return svc
+}
+
+// ensureOpsTables creates the kill_switches / staged_rollouts tables.
+func (s *KillSwitchService) ensureOpsTables(ctx context.Context) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS kill_switches (
+			switch_id VARCHAR(128) PRIMARY KEY,
+			name VARCHAR(256) NOT NULL,
+			description TEXT,
+			component VARCHAR(64) NOT NULL,
+			enabled BOOLEAN DEFAULT FALSE,
+			fallback_mode VARCHAR(32),
+			activated_at TIMESTAMP,
+			activated_by VARCHAR(128),
+			reason TEXT,
+			auto_revert BOOLEAN DEFAULT FALSE,
+			revert_after_mins INTEGER
+		)`,
+		`CREATE TABLE IF NOT EXISTS staged_rollouts (
+			rollout_id VARCHAR(128) PRIMARY KEY,
+			name VARCHAR(256) NOT NULL,
+			component VARCHAR(64) NOT NULL,
+			version VARCHAR(64) NOT NULL,
+			status VARCHAR(32) NOT NULL,
+			current_stage INTEGER DEFAULT 0,
+			stages JSONB NOT NULL,
+			started_at TIMESTAMP,
+			completed_at TIMESTAMP,
+			created_by VARCHAR(128) NOT NULL,
+			metrics JSONB
+		)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// loadPersistedState overlays persisted state onto the defaults.
+func (s *KillSwitchService) loadPersistedState(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT switch_id, name, COALESCE(description,''), component, enabled,
+		       COALESCE(fallback_mode,''), activated_at, COALESCE(activated_by,''),
+		       COALESCE(reason,''), COALESCE(auto_revert,FALSE), COALESCE(revert_after_mins,0)
+		FROM kill_switches`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for rows.Next() {
+		sw := &KillSwitch{}
+		if err := rows.Scan(&sw.SwitchID, &sw.Name, &sw.Description, &sw.Component,
+			&sw.Enabled, &sw.FallbackMode, &sw.ActivatedAt, &sw.ActivatedBy,
+			&sw.Reason, &sw.AutoRevert, &sw.RevertAfter); err != nil {
+			return err
+		}
+		s.switches[sw.SwitchID] = sw
+	}
+	return rows.Err()
 }
 
 // initializeDefaultSwitches sets up default kill switches
@@ -768,12 +841,17 @@ func (s *KillSwitchService) ActivateKillSwitch(ctx context.Context, switchID, ac
 	}
 
 	now := time.Now().UTC()
+	prev := *sw
 	sw.Enabled = true
 	sw.ActivatedAt = &now
 	sw.ActivatedBy = activatedBy
 	sw.Reason = reason
 
-	return s.persistSwitch(ctx, sw)
+	if err := s.persistSwitch(ctx, sw); err != nil {
+		*sw = prev // roll back: never report a kill that was not persisted
+		return fmt.Errorf("kill switch activation could not be persisted: %w", err)
+	}
+	return nil
 }
 
 // DeactivateKillSwitch deactivates a kill switch
@@ -786,12 +864,17 @@ func (s *KillSwitchService) DeactivateKillSwitch(ctx context.Context, switchID, 
 		return fmt.Errorf("kill switch not found: %s", switchID)
 	}
 
+	prev := *sw
 	sw.Enabled = false
 	sw.ActivatedAt = nil
 	sw.ActivatedBy = ""
 	sw.Reason = ""
 
-	return s.persistSwitch(ctx, sw)
+	if err := s.persistSwitch(ctx, sw); err != nil {
+		*sw = prev
+		return fmt.Errorf("kill switch deactivation could not be persisted: %w", err)
+	}
+	return nil
 }
 
 // IsKillSwitchActive checks if a kill switch is active
@@ -937,13 +1020,38 @@ func (s *KillSwitchService) checkSuccessCriteria(rollout *StagedRollout) bool {
 }
 
 func (s *KillSwitchService) persistSwitch(ctx context.Context, sw *KillSwitch) error {
-	// Implementation would persist to database
-	return nil
+	if s.db == nil {
+		return nil // dev mode without DB; constructor panics in DB-backed deployments
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO kill_switches (switch_id, name, description, component, enabled,
+			fallback_mode, activated_at, activated_by, reason, auto_revert, revert_after_mins)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		ON CONFLICT (switch_id) DO UPDATE SET
+			enabled=$5, activated_at=$7, activated_by=$8, reason=$9,
+			auto_revert=$10, revert_after_mins=$11`,
+		sw.SwitchID, sw.Name, sw.Description, sw.Component, sw.Enabled,
+		sw.FallbackMode, sw.ActivatedAt, sw.ActivatedBy, sw.Reason,
+		sw.AutoRevert, sw.RevertAfter)
+	return err
 }
 
 func (s *KillSwitchService) persistRollout(ctx context.Context, rollout *StagedRollout) error {
-	// Implementation would persist to database
-	return nil
+	if s.db == nil {
+		return nil
+	}
+	stagesJSON, _ := json.Marshal(rollout.Stages)
+	metricsJSON, _ := json.Marshal(rollout.Metrics)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO staged_rollouts (rollout_id, name, component, version, status,
+			current_stage, stages, started_at, completed_at, created_by, metrics)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		ON CONFLICT (rollout_id) DO UPDATE SET
+			status=$5, current_stage=$6, stages=$7, started_at=$8, completed_at=$9, metrics=$11`,
+		rollout.RolloutID, rollout.Name, rollout.Component, rollout.Version, rollout.Status,
+		rollout.CurrentStage, stagesJSON, rollout.StartedAt, rollout.CompletedAt,
+		rollout.CreatedBy, metricsJSON)
+	return err
 }
 
 // =============================================================================

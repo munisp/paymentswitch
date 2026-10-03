@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -14,13 +15,20 @@ import (
 	"syscall"
 	"time"
 
+	_ "github.com/lib/pq"
 	"github.com/payment-switch/go-services/internal/integration"
 	"github.com/payment-switch/go-services/internal/mojaloop"
+	"github.com/payment-switch/go-services/internal/national"
+	"github.com/payment-switch/go-services/internal/operations"
 )
 
 // Server configuration
 var (
 	port = getEnv("PORT", "8080")
+	// settlementEngines holds the mounted engine host so graceful shutdown can
+	// stop the settlement window scheduler. Nil when the engines refused to
+	// mount (no DATABASE_URL / persistence failure).
+	settlementEngines *SettlementEngineHost
 )
 
 func getEnv(key, defaultValue string) string {
@@ -126,6 +134,49 @@ func main() {
 	// machine may create, post, or void funds holds.
 	mux.HandleFunc("/api/v1/tigerbeetle/transfer", legacyLedgerEndpointDisabled)
 
+	// Admin REST API (audit fix: admin-dashboard called /api/v1/* endpoints
+	// with no handler). Postgres-backed; refuses to mount without DATABASE_URL
+	// rather than serving fabricated or in-memory state.
+	if dbURL := os.Getenv("DATABASE_URL"); dbURL != "" {
+		if db, err := sql.Open("postgres", dbURL); err == nil {
+			db.SetMaxOpenConns(20)
+			db.SetConnMaxLifetime(5 * time.Minute)
+			if adminAPI, err := NewAdminAPI(db); err != nil {
+				log.Printf("[admin-api] schema init failed, admin API not mounted: %v", err)
+			} else {
+				adminAPI.RegisterRoutes(mux)
+				logAdminMount()
+			}
+			// Component kill switches (fraud model / AML screening / challenger)
+			NewKillSwitchHTTP(operations.NewKillSwitchService(db)).RegisterRoutes(mux)
+			log.Println("[killswitch] component kill-switch API mounted at /api/v1/killswitch/*")
+			// NOC kill switches (also Postgres-backed, hydrated on boot)
+			noc := national.NewNOCOperationsCenter(db, nil, nil, &national.NOCConfig{
+				AlertWebhookURL:       os.Getenv("ALERT_WEBHOOK_URL"),
+				SlackWebhookURL:       os.Getenv("SLACK_WEBHOOK_URL"),
+				PagerDutyAPIKey:       os.Getenv("PAGERDUTY_API_KEY"),
+				EscalationTimeMinutes: 15,
+			})
+			national.NewNOCHandler(noc).RegisterRoutes(mux)
+			log.Println("[noc] kill-switch API mounted at /api/v1/noc/*")
+			// Settlement + reconciliation engines: previously library-only
+			// code exercised by tests. Now hosted live, Postgres write-through
+			// persisted with hydrate-on-boot; refuses to mount without a
+			// working database (no in-memory settlement for a payment switch).
+			if engineHost, err := NewSettlementEngineHost(db); err != nil {
+				log.Printf("[settlement-engine] persistence attach failed, engines NOT mounted: %v", err)
+			} else {
+				engineHost.RegisterRoutes(mux, requireLedgerRoles, operators, regulators)
+				settlementEngines = engineHost
+				logSettlementMount()
+			}
+		} else {
+			log.Printf("[admin-api] DATABASE_URL set but connection failed: %v", err)
+		}
+	} else {
+		log.Println("[admin-api] DATABASE_URL unset — admin API not mounted (refusing in-memory state)")
+	}
+
 	// Every non-health ledger route independently verifies a Keycloak RS256
 	// bearer token. APISIX remains the edge enforcement point, but no direct
 	// internal request may substitute a shared-secret token.
@@ -172,6 +223,9 @@ func main() {
 	<-quit
 
 	log.Println("Shutting down server...")
+	if settlementEngines != nil {
+		settlementEngines.Stop()
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

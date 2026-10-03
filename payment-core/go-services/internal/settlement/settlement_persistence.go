@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	_ "github.com/lib/pq"
@@ -140,6 +142,29 @@ func (e *SettlementEngine) loadState() error {
 	}
 	if err := batchRows.Err(); err != nil {
 		return err
+	}
+
+	// Restore the batch counter so post-restart batch IDs never collide with
+	// persisted ones (persistBatch upserts — a collision would silently
+	// overwrite an earlier batch). Batch IDs look like "STL-SWIFT-000123".
+	maxCounter := 0
+	scanCounter := func(id string) {
+		idx := strings.LastIndex(id, "-")
+		if idx < 0 {
+			return
+		}
+		if n, err := strconv.Atoi(id[idx+1:]); err == nil && n > maxCounter {
+			maxCounter = n
+		}
+	}
+	for id := range e.activeBatches {
+		scanCounter(id)
+	}
+	for _, b := range e.completedBatch {
+		scanCounter(b.BatchID)
+	}
+	if maxCounter > e.batchCounter {
+		e.batchCounter = maxCounter
 	}
 
 	// Pending transfers.

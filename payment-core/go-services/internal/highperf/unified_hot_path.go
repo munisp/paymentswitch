@@ -41,6 +41,7 @@ type UnifiedHotPath struct {
 	totalFailed    uint64
 	totalRejected  uint64
 	totalLatencyNs uint64
+	emitFailures   uint64
 
 	// Control
 	ctx    context.Context
@@ -309,11 +310,18 @@ func (uhp *UnifiedHotPath) emitTransferEventAsync(req TransferRequest) {
 	copy(payload[16:32], req.DebitAccountID[:])
 	copy(payload[32:48], req.CreditAccountID[:])
 
-	// Non-blocking emit through circuit breaker
+	// Non-blocking emit through circuit breaker. Failures are counted and
+	// surfaced via metrics — never silently discarded. Events that fail to
+	// emit here are durable in the transactional outbox (DB) or the spill
+	// files (KafkaOutbox.SpillDir), so a failure means replay is required,
+	// not data loss; the counter makes the gap observable.
 	go func() {
-		_ = uhp.kafkaCircuitBreaker.Execute(func() error {
+		if err := uhp.kafkaCircuitBreaker.Execute(func() error {
 			return uhp.kafkaOutbox.Emit("payment.transfers", req.ID[:], payload, nil)
-		})
+		}); err != nil {
+			atomic.AddUint64(&uhp.emitFailures, 1)
+			uhp.metrics.IncrCounter("transfer_event_emit_failures_total", 1)
+		}
 	}()
 }
 
@@ -341,7 +349,10 @@ func (uhp *UnifiedHotPath) processMLScoring(req FraudScoringRequest) {
 	copy(payload[16:32], req.PayerAccountID[:])
 	copy(payload[32:48], req.PayeeAccountID[:])
 
-	_ = uhp.kafkaOutbox.Emit("fraud.scoring.requests", req.TransferID[:], payload, nil)
+	if err := uhp.kafkaOutbox.Emit("fraud.scoring.requests", req.TransferID[:], payload, nil); err != nil {
+		atomic.AddUint64(&uhp.emitFailures, 1)
+		uhp.metrics.IncrCounter("ml_scoring_emit_failures_total", 1)
+	}
 	uhp.metrics.IncrCounter("ml_scoring_requests", 1)
 }
 
@@ -392,6 +403,7 @@ func (uhp *UnifiedHotPath) Stats() HotPathStats {
 		KafkaSent:             kafkaSent,
 		KafkaFailed:           kafkaFailed,
 		KafkaDropped:          kafkaDropped,
+		EmitFailures:          atomic.LoadUint64(&uhp.emitFailures),
 		TBCircuitState:        uhp.tbCircuitBreaker.State(),
 		KafkaCircuitState:     uhp.kafkaCircuitBreaker.State(),
 		HealthStatus:          uhp.healthChecker.IsHealthy(),
@@ -422,6 +434,7 @@ type HotPathStats struct {
 	KafkaSent             uint64
 	KafkaFailed           uint64
 	KafkaDropped          uint64
+	EmitFailures          uint64
 	TBCircuitState        string
 	KafkaCircuitState     string
 	HealthStatus          bool

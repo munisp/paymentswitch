@@ -44,7 +44,7 @@ func (s *WebhookService) ensureSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_webhook_subs_user ON webhook_subscriptions(user_id);
 
-	CREATE TABLE IF NOT EXISTS webhook_events (
+	CREATE TABLE IF NOT EXISTS go_webhook_events (
 		id             TEXT PRIMARY KEY,
 		remittance_id  TEXT NOT NULL,
 		event          TEXT NOT NULL,
@@ -52,11 +52,11 @@ func (s *WebhookService) ensureSchema() error {
 		timestamp      TIMESTAMPTZ NOT NULL,
 		signature      TEXT
 	);
-	CREATE INDEX IF NOT EXISTS idx_webhook_events_rem ON webhook_events(remittance_id);
+	CREATE INDEX IF NOT EXISTS idx_webhook_events_rem ON go_webhook_events(remittance_id);
 
-	CREATE TABLE IF NOT EXISTS webhook_deliveries (
+	CREATE TABLE IF NOT EXISTS go_webhook_deliveries (
 		id               TEXT PRIMARY KEY,
-		webhook_event_id TEXT NOT NULL REFERENCES webhook_events(id),
+		webhook_event_id TEXT NOT NULL REFERENCES go_webhook_events(id),
 		url              TEXT NOT NULL,
 		status           TEXT NOT NULL DEFAULT 'pending',
 		attempts         INT NOT NULL DEFAULT 0,
@@ -66,8 +66,8 @@ func (s *WebhookService) ensureSchema() error {
 		response_body    TEXT,
 		error            TEXT
 	);
-	CREATE INDEX IF NOT EXISTS idx_webhook_del_event ON webhook_deliveries(webhook_event_id);
-	CREATE INDEX IF NOT EXISTS idx_webhook_del_status ON webhook_deliveries(status);
+	CREATE INDEX IF NOT EXISTS idx_webhook_del_event ON go_webhook_deliveries(webhook_event_id);
+	CREATE INDEX IF NOT EXISTS idx_webhook_del_status ON go_webhook_deliveries(status);
 	`
 	_, err := s.db.ExecContext(ctx, schema)
 	return err
@@ -104,7 +104,7 @@ func (s *WebhookService) loadState() error {
 
 	// Load events
 	eRows, err := s.db.QueryContext(ctx, `SELECT id, remittance_id, event, data, timestamp, signature
-		FROM webhook_events`)
+		FROM go_webhook_events`)
 	if err != nil {
 		return err
 	}
@@ -130,7 +130,7 @@ func (s *WebhookService) loadState() error {
 	// Load deliveries
 	dRows, err := s.db.QueryContext(ctx, `SELECT id, webhook_event_id, url, status, attempts,
 		last_attempt_at, next_retry_at, response_code, response_body, error
-		FROM webhook_deliveries`)
+		FROM go_webhook_deliveries`)
 	if err != nil {
 		return err
 	}
@@ -188,7 +188,7 @@ func (s *WebhookService) persistEvent(e *WebhookEvent) {
 	defer cancel()
 
 	data, _ := json.Marshal(e.Data)
-	s.db.ExecContext(ctx, `INSERT INTO webhook_events
+	s.db.ExecContext(ctx, `INSERT INTO go_webhook_events
 		(id, remittance_id, event, data, timestamp, signature)
 		VALUES ($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (id) DO NOTHING`,
@@ -202,7 +202,7 @@ func (s *WebhookService) persistDelivery(d *WebhookDelivery) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	s.db.ExecContext(ctx, `INSERT INTO webhook_deliveries
+	s.db.ExecContext(ctx, `INSERT INTO go_webhook_deliveries
 		(id, webhook_event_id, url, status, attempts, last_attempt_at,
 		 next_retry_at, response_code, response_body, error)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)

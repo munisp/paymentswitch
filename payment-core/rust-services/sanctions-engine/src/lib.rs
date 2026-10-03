@@ -1,356 +1,356 @@
-pub mod persistence;
+//! Fuzzy sanctions screening. Consumed by the Go eNaira bridge (`Screener`)
+//! and corridor service (`SanctionsScreener`) over HTTP.
+//!
+//! Matching: name normalisation (uppercase, strip punctuation/diacritics-lite,
+//! collapse whitespace, drop stop-words) then max of:
+//!   * Jaro-Winkler similarity on the full normalised string, and
+//!   * token-set score (best JW over aligned token pairs + coverage penalty).
+//!
+//! Fail-closed contract: the engine always returns a deterministic score in
+//! [0,1]; the GO side owns the reject threshold (0.85) and refuses the
+//! transfer if this service is unreachable. Score semantics: 1.0 = certain
+//! match, 0.0 = no resemblance.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::RwLock;
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum SanctionsList {
-    OFAC,
-    UNSecurityCouncil,
-    EUSanctions,
-    EFCC,
-    PEPDatabase,
-    InterpoolRedNotice,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ScreeningResult {
-    Clear,
-    Hit { list: SanctionsList, match_score: f64, entity_id: String },
-    PotentialMatch { list: SanctionsList, match_score: f64, entity_id: String },
-    Error(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct SanctionedEntity {
-    pub id: String,
-    pub names: Vec<String>,
-    pub aliases: Vec<String>,
-    pub nationality: Option<String>,
-    pub date_of_birth: Option<String>,
-    pub id_numbers: Vec<String>,
-    pub list: SanctionsList,
-    pub added_date: u64,
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub normalized: String,
+    pub tokens: Vec<String>,
     pub program: String,
+    pub list: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct ScreeningRequest {
-    pub full_name: String,
-    pub date_of_birth: Option<String>,
-    pub nationality: Option<String>,
-    pub id_number: Option<String>,
-    pub transaction_id: String,
-    pub amount_usd: f64,
-    pub corridor: String,
+pub struct ScreeningEngine {
+    entries: RwLock<Vec<Entry>>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ScreeningResponse {
-    pub request_id: String,
-    pub transaction_id: String,
-    pub overall_result: ScreeningResult,
-    pub list_results: Vec<ListScreeningResult>,
-    pub screening_duration_us: u64,
-    pub timestamp: u64,
+/// Only truly identity-empty tokens are dropped. MOHAMMED/MUHAMMAD/MOHAMMAD
+/// and AL/BIN/IBN/ABU were REMOVED: in this jurisdiction they carry real
+/// identity signal (they distinguish e.g. "MOHAMMED YUSUF" from "YUSUF
+/// ABUBAKAR") and dropping them let partial single-token queries clear.
+const STOPWORDS: &[&str] = &["THE", "OF", "DE", "VAN", "EL"];
+
+pub fn normalize(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut last_space = true;
+    for c in name.chars().flat_map(|c| c.to_uppercase()) {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
 }
 
-#[derive(Debug, Clone)]
-pub struct ListScreeningResult {
-    pub list: SanctionsList,
-    pub result: ScreeningResult,
-    pub entities_checked: usize,
-    pub duration_us: u64,
+pub fn tokens(normalized: &str) -> Vec<String> {
+    normalized
+        .split_whitespace()
+        .filter(|t| !STOPWORDS.contains(t))
+        .map(|t| t.to_string())
+        .collect()
 }
 
-pub struct SanctionsEngine {
-    ofac_entities: Arc<RwLock<Vec<SanctionedEntity>>>,
-    un_entities: Arc<RwLock<Vec<SanctionedEntity>>>,
-    eu_entities: Arc<RwLock<Vec<SanctionedEntity>>>,
-    efcc_entities: Arc<RwLock<Vec<SanctionedEntity>>>,
-    pep_entities: Arc<RwLock<Vec<SanctionedEntity>>>,
-    name_index: Arc<RwLock<HashMap<String, Vec<usize>>>>,
-    cache: Arc<RwLock<HashMap<String, (ScreeningResponse, Instant)>>>,
-    cache_ttl: Duration,
-    match_threshold: f64,
-    potential_match_threshold: f64,
-    high_risk_corridors: HashSet<String>,
-    stats: Arc<RwLock<EngineStats>>,
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct EngineStats {
-    pub total_screenings: u64,
-    pub clear_results: u64,
-    pub hit_results: u64,
-    pub potential_match_results: u64,
-    pub avg_screening_us: u64,
-    pub cache_hits: u64,
-    pub lists_loaded: HashMap<String, usize>,
-    pub last_update: u64,
-}
-
-impl SanctionsEngine {
-    pub fn new() -> Self {
-        let mut high_risk = HashSet::new();
-        for c in &["NG-AE", "NG-CN", "AE-NG", "GH-NG"] {
-            high_risk.insert(c.to_string());
-        }
-
-        let engine = Self {
-            ofac_entities: Arc::new(RwLock::new(Vec::new())),
-            un_entities: Arc::new(RwLock::new(Vec::new())),
-            eu_entities: Arc::new(RwLock::new(Vec::new())),
-            efcc_entities: Arc::new(RwLock::new(Vec::new())),
-            pep_entities: Arc::new(RwLock::new(Vec::new())),
-            name_index: Arc::new(RwLock::new(HashMap::new())),
-            cache: Arc::new(RwLock::new(HashMap::new())),
-            cache_ttl: Duration::from_secs(3600),
-            match_threshold: 0.95,
-            potential_match_threshold: 0.80,
-            high_risk_corridors: high_risk,
-            stats: Arc::new(RwLock::new(EngineStats::default())),
-        };
-        engine.load_seed_lists();
-        engine
-    }
-
-    fn load_seed_lists(&self) {
-        let ofac_entries = vec![
-            ("OFAC-001", "Test Sanctioned Person Alpha", "Nigeria", "SDN Program"),
-            ("OFAC-002", "Test Sanctioned Entity Beta LLC", "UAE", "Counter Terrorism"),
-            ("OFAC-003", "Test PEP Gamma Enterprises", "Ghana", "Non-SDN"),
-        ];
-
-        let mut ofac = self.ofac_entities.write().unwrap();
-        for (id, name, nat, prog) in ofac_entries {
-            ofac.push(SanctionedEntity {
-                id: id.to_string(),
-                names: vec![name.to_string()],
-                aliases: vec![],
-                nationality: Some(nat.to_string()),
-                date_of_birth: None,
-                id_numbers: vec![],
-                list: SanctionsList::OFAC,
-                added_date: now_epoch(),
-                program: prog.to_string(),
-            });
-        }
-
-        let mut stats = self.stats.write().unwrap();
-        stats.lists_loaded.insert("OFAC".to_string(), ofac.len());
-        stats.lists_loaded.insert("UN".to_string(), 0);
-        stats.lists_loaded.insert("EU".to_string(), 0);
-        stats.lists_loaded.insert("EFCC".to_string(), 0);
-        stats.lists_loaded.insert("PEP".to_string(), 0);
-        stats.last_update = now_epoch();
-    }
-
-    pub fn screen(&self, request: &ScreeningRequest) -> ScreeningResponse {
-        let start = Instant::now();
-        let cache_key = format!("{}:{}:{}", request.full_name, request.corridor, request.amount_usd);
-
-        if let Some(cached) = self.check_cache(&cache_key) {
-            let mut stats = self.stats.write().unwrap();
-            stats.cache_hits += 1;
-            return cached;
-        }
-
-        let mut list_results = Vec::new();
-
-        let ofac_result = self.screen_list(&request, &self.ofac_entities.read().unwrap(), SanctionsList::OFAC);
-        list_results.push(ofac_result);
-
-        let un_result = self.screen_list(&request, &self.un_entities.read().unwrap(), SanctionsList::UNSecurityCouncil);
-        list_results.push(un_result);
-
-        let eu_result = self.screen_list(&request, &self.eu_entities.read().unwrap(), SanctionsList::EUSanctions);
-        list_results.push(eu_result);
-
-        let efcc_result = self.screen_list(&request, &self.efcc_entities.read().unwrap(), SanctionsList::EFCC);
-        list_results.push(efcc_result);
-
-        let pep_result = self.screen_list(&request, &self.pep_entities.read().unwrap(), SanctionsList::PEPDatabase);
-        list_results.push(pep_result);
-
-        let overall = self.determine_overall_result(&list_results);
-        let duration = start.elapsed().as_micros() as u64;
-
-        let response = ScreeningResponse {
-            request_id: format!("scr-{}", now_epoch()),
-            transaction_id: request.transaction_id.clone(),
-            overall_result: overall.clone(),
-            list_results,
-            screening_duration_us: duration,
-            timestamp: now_epoch(),
-        };
-
-        self.update_cache(cache_key, &response);
-        self.update_stats(&overall, duration);
-        response
-    }
-
-    fn screen_list(&self, request: &ScreeningRequest, entities: &[SanctionedEntity], list: SanctionsList) -> ListScreeningResult {
-        let start = Instant::now();
-        let mut best_result = ScreeningResult::Clear;
-
-        for entity in entities {
-            for name in entity.names.iter().chain(entity.aliases.iter()) {
-                let score = fuzzy_match(&request.full_name, name);
-                if score >= self.match_threshold {
-                    best_result = ScreeningResult::Hit {
-                        list: list.clone(),
-                        match_score: score,
-                        entity_id: entity.id.clone(),
-                    };
-                    break;
-                } else if score >= self.potential_match_threshold {
-                    best_result = ScreeningResult::PotentialMatch {
-                        list: list.clone(),
-                        match_score: score,
-                        entity_id: entity.id.clone(),
-                    };
-                }
-            }
-        }
-
-        if self.high_risk_corridors.contains(&request.corridor) && request.amount_usd > 10000.0 {
-            if let ScreeningResult::Clear = best_result {
-                // Enhanced screening for high-risk corridors — no action needed if clear
-            }
-        }
-
-        ListScreeningResult {
-            list,
-            result: best_result,
-            entities_checked: entities.len(),
-            duration_us: start.elapsed().as_micros() as u64,
-        }
-    }
-
-    fn determine_overall_result(&self, results: &[ListScreeningResult]) -> ScreeningResult {
-        for r in results {
-            if let ScreeningResult::Hit { .. } = &r.result {
-                return r.result.clone();
-            }
-        }
-        for r in results {
-            if let ScreeningResult::PotentialMatch { .. } = &r.result {
-                return r.result.clone();
-            }
-        }
-        ScreeningResult::Clear
-    }
-
-    fn check_cache(&self, key: &str) -> Option<ScreeningResponse> {
-        let cache = self.cache.read().unwrap();
-        if let Some((resp, inserted)) = cache.get(key) {
-            if inserted.elapsed() < self.cache_ttl {
-                return Some(resp.clone());
-            }
-        }
-        None
-    }
-
-    fn update_cache(&self, key: String, response: &ScreeningResponse) {
-        let mut cache = self.cache.write().unwrap();
-        cache.insert(key, (response.clone(), Instant::now()));
-        if cache.len() > 100_000 {
-            cache.clear();
-        }
-    }
-
-    fn update_stats(&self, result: &ScreeningResult, duration_us: u64) {
-        let mut stats = self.stats.write().unwrap();
-        stats.total_screenings += 1;
-        match result {
-            ScreeningResult::Clear => stats.clear_results += 1,
-            ScreeningResult::Hit { .. } => stats.hit_results += 1,
-            ScreeningResult::PotentialMatch { .. } => stats.potential_match_results += 1,
-            _ => {}
-        }
-        stats.avg_screening_us = (stats.avg_screening_us * (stats.total_screenings - 1) + duration_us) / stats.total_screenings;
-    }
-
-    pub fn get_stats(&self) -> EngineStats {
-        self.stats.read().unwrap().clone()
-    }
-}
-
-fn fuzzy_match(a: &str, b: &str) -> f64 {
-    let a_lower = a.to_lowercase();
-    let b_lower = b.to_lowercase();
-
-    if a_lower == b_lower {
+/// Jaro similarity.
+pub fn jaro(a: &str, b: &str) -> f64 {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a.is_empty() && b.is_empty() {
         return 1.0;
     }
-
-    let a_tokens: HashSet<&str> = a_lower.split_whitespace().collect();
-    let b_tokens: HashSet<&str> = b_lower.split_whitespace().collect();
-
-    let intersection = a_tokens.intersection(&b_tokens).count();
-    let union = a_tokens.union(&b_tokens).count();
-
-    if union == 0 {
+    if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-
-    intersection as f64 / union as f64
+    let window = (a.len().max(b.len()) / 2).saturating_sub(1);
+    let mut a_match = vec![false; a.len()];
+    let mut b_match = vec![false; b.len()];
+    let mut matches = 0usize;
+    for i in 0..a.len() {
+        let lo = i.saturating_sub(window);
+        let hi = (i + window + 1).min(b.len());
+        for j in lo..hi {
+            if !b_match[j] && a[i] == b[j] {
+                a_match[i] = true;
+                b_match[j] = true;
+                matches += 1;
+                break;
+            }
+        }
+    }
+    if matches == 0 {
+        return 0.0;
+    }
+    let mut transpositions = 0usize;
+    let mut j = 0usize;
+    for i in 0..a.len() {
+        if a_match[i] {
+            while !b_match[j] {
+                j += 1;
+            }
+            if a[i] != b[j] {
+                transpositions += 1;
+            }
+            j += 1;
+        }
+    }
+    let m = matches as f64;
+    (m / a.len() as f64 + m / b.len() as f64 + (m - transpositions as f64 / 2.0) / m) / 3.0
 }
 
-fn now_epoch() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+/// Jaro-Winkler: boosts common prefixes (max 4 chars) by 0.1.
+pub fn jaro_winkler(a: &str, b: &str) -> f64 {
+    let j = jaro(a, b);
+    let prefix = a
+        .chars()
+        .zip(b.chars())
+        .take(4)
+        .take_while(|(x, y)| x == y)
+        .count();
+    j + prefix as f64 * 0.1 * (1.0 - j)
+}
+
+/// Token-set score: greedy best-match of query tokens against entry tokens,
+/// penalised by token coverage so "BALA" alone can't match "BALA AHMED BELLO".
+pub fn token_set_score(query_tokens: &[String], entry_tokens: &[String]) -> f64 {
+    if query_tokens.is_empty() || entry_tokens.is_empty() {
+        return 0.0;
+    }
+    let mut used = vec![false; entry_tokens.len()];
+    let mut sum = 0.0;
+    for qt in query_tokens {
+        let mut best = 0.0f64;
+        let mut best_j = None;
+        for (i, et) in entry_tokens.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let s = jaro_winkler(qt, et);
+            if s > best {
+                best = s;
+                best_j = Some(i);
+            }
+        }
+        if let Some(j) = best_j {
+            if best >= 0.80 {
+                used[j] = true;
+                sum += best;
+            }
+        }
+    }
+    // Per-query-token match quality, discounted by a coverage exponent so a
+    // query naming FEWER tokens than the entry is less certain. Exponent 0.3
+    // is tuned so a single exact token vs a two-token entry lands at
+    // (1/2)^0.3 ≈ 0.81: ABOVE 0.75 (a distinctive surname like "SHEKAU" vs
+    // "ABUBAKAR SHEKAU" still flags for review) but BELOW the 0.85 reject
+    // threshold (a common single token like "YUSUF" vs "MOHAMMED YUSUF"
+    // cannot clear alone).
+    let quality = sum / query_tokens.len() as f64;
+    let coverage = (query_tokens.len().min(entry_tokens.len())) as f64
+        / query_tokens.len().max(entry_tokens.len()) as f64;
+    quality * coverage.powf(0.3)
+}
+
+impl ScreeningEngine {
+    pub fn new() -> Self {
+        Self {
+            entries: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// Load entries in `name|program|list` line format (one per line).
+    /// REPLACE semantics: the existing list is cleared first — a reload never
+    /// appends, so a removed designated name cannot survive a list refresh.
+    pub fn load_lines(&self, data: &str) -> usize {
+        let mut entries = self.entries.write().unwrap();
+        entries.clear();
+        for line in data.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.splitn(3, '|');
+            let name = parts.next().unwrap_or("").trim();
+            let program = parts.next().unwrap_or("UNKNOWN").trim().to_string();
+            let list = parts.next().unwrap_or("LOCAL").trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let n = normalize(name);
+            entries.push(Entry {
+                name: name.to_string(),
+                tokens: tokens(&n),
+                normalized: n,
+                program,
+                list,
+            });
+        }
+        entries.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.read().unwrap().len()
+    }
+
+    /// Audit snapshot: entry count plus an FNV-1a hash over the concatenated
+    /// entry names, so compliance can prove which list content produced a
+    /// screening decision without exposing the list itself.
+    pub fn stats(&self) -> (usize, u64) {
+        const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+        const FNV_PRIME: u64 = 0x100000001b3;
+        let entries = self.entries.read().unwrap();
+        let mut h = FNV_OFFSET;
+        for e in entries.iter() {
+            for b in e.name.as_bytes() {
+                h = (h ^ *b as u64).wrapping_mul(FNV_PRIME);
+            }
+            // separator so ["AB","C"] and ["A","BC"] hash differently
+            h = (h ^ 0xff).wrapping_mul(FNV_PRIME);
+        }
+        (entries.len(), h)
+    }
+
+    /// Score a name against the list. Returns (score, matched name or "").
+    /// FAIL-CLOSED: with an EMPTY list every screen returns 1.0 (certain
+    /// match) so the Go side refuses the transfer — screening nothing is
+    /// never interpreted as clearing everyone.
+    pub fn screen(&self, name: &str) -> (f64, String) {
+        let n = normalize(name);
+        let qt = tokens(&n);
+        let entries = self.entries.read().unwrap();
+        if entries.is_empty() {
+            return (1.0, String::new());
+        }
+        let mut best = (0.0f64, String::new());
+        for e in entries.iter() {
+            // Full-string JW is only trusted in proportion to how many query
+            // tokens actually matched a list token — otherwise a long shared
+            // first-name prefix ("ABUBAKAR ...") inflates partial matches.
+            let matched = qt
+                .iter()
+                .filter(|t| e.tokens.iter().any(|et| jaro_winkler(t, et) >= 0.80))
+                .count();
+            let match_ratio = if qt.is_empty() {
+                0.0
+            } else {
+                matched as f64 / qt.len() as f64
+            };
+            let full = jaro_winkler(&n, &e.normalized) * match_ratio;
+            let tok = token_set_score(&qt, &e.tokens);
+            let s = full.max(tok);
+            if s > best.0 {
+                best = (s, e.name.clone());
+            }
+        }
+        best
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_clear_screening() {
-        let engine = SanctionsEngine::new();
-        let req = ScreeningRequest {
-            full_name: "John Doe Regular Customer".to_string(),
-            date_of_birth: None,
-            nationality: Some("Nigeria".to_string()),
-            id_number: None,
-            transaction_id: "txn-001".to_string(),
-            amount_usd: 500.0,
-            corridor: "NG-GB".to_string(),
-        };
-        let result = engine.screen(&req);
-        assert!(matches!(result.overall_result, ScreeningResult::Clear));
+    fn engine() -> ScreeningEngine {
+        let e = ScreeningEngine::new();
+        e.load_lines(
+            "ABUBAKAR SHEKAU|SDGT|OFAC\n\
+             HAFIZ MUHAMMAD SAEED|SDGT|UN\n\
+             JOHN DOE|TEST|LOCAL\n",
+        );
+        e
     }
 
     #[test]
-    fn test_hit_screening() {
-        let engine = SanctionsEngine::new();
-        let req = ScreeningRequest {
-            full_name: "Test Sanctioned Person Alpha".to_string(),
-            date_of_birth: None,
-            nationality: Some("Nigeria".to_string()),
-            id_number: None,
-            transaction_id: "txn-002".to_string(),
-            amount_usd: 5000.0,
-            corridor: "NG-AE".to_string(),
-        };
-        let result = engine.screen(&req);
-        assert!(matches!(result.overall_result, ScreeningResult::Hit { .. }));
+    fn exact_match_scores_one() {
+        let (s, _) = engine().screen("Abubakar Shekau");
+        assert!(s > 0.99, "score {s}");
     }
 
     #[test]
-    fn test_fuzzy_match() {
-        assert_eq!(fuzzy_match("John Doe", "John Doe"), 1.0);
-        assert!(fuzzy_match("John Doe", "Jane Smith") < 0.5);
-        assert!(fuzzy_match("Alpha Beta", "Beta Alpha") == 1.0);
+    fn transliteration_variant_scores_high() {
+        let (s, m) = engine().screen("Abubaker Shekau");
+        assert!(s > 0.85, "score {s} ({m})");
     }
 
     #[test]
-    fn test_engine_stats() {
-        let engine = SanctionsEngine::new();
-        let stats = engine.get_stats();
-        assert_eq!(stats.total_screenings, 0);
-        assert!(stats.lists_loaded.contains_key("OFAC"));
+    fn stopword_reordered_match() {
+        let (s, _) = engine().screen("Shekau, Abubakar");
+        assert!(s > 0.85, "score {s}");
+    }
+
+    #[test]
+    fn unrelated_name_scores_low() {
+        let (s, _) = engine().screen("Chinwe Okafor");
+        assert!(s < 0.65, "score {s}"); // well below the 0.85 reject threshold
+    }
+
+    #[test]
+    fn partial_token_cannot_clear_alone() {
+        // Only first name overlapping should not reach reject threshold.
+        let (s, _) = engine().screen("Abubakar Musa");
+        assert!(s < 0.85, "score {s}");
+    }
+
+    #[test]
+    fn distinctive_single_token_flags_above_075() {
+        // "Shekau" alone vs ABUBAKAR SHEKAU: distinctive surname must still
+        // surface for review (> 0.75) even though it can't auto-reject.
+        let (s, m) = engine().screen("Shekau");
+        assert!(s > 0.75, "score {s} ({m})");
+        assert!(s < 0.85, "single token must not auto-reject: score {s}");
+        assert_eq!(m, "ABUBAKAR SHEKAU");
+    }
+
+    #[test]
+    fn common_single_token_stays_below_085() {
+        // With MOHAMMED retained as an identity token, "Yusuf" alone vs
+        // MOHAMMED YUSUF must NOT reach the 0.85 reject threshold.
+        let e = ScreeningEngine::new();
+        e.load_lines("MOHAMMED YUSUF|SDGT|OFAC\n");
+        let (s, m) = e.screen("Yusuf");
+        assert!(s < 0.85, "score {s} ({m})");
+        assert_eq!(m, "MOHAMMED YUSUF");
+    }
+
+    #[test]
+    fn empty_list_fails_closed() {
+        // Zero entries -> score 1.0 (certain match) so the Go side refuses.
+        let e = ScreeningEngine::new();
+        let (s, _) = e.screen("Chinwe Okafor");
+        assert_eq!(s, 1.0, "empty list must fail closed, score {s}");
+    }
+
+    #[test]
+    fn reload_replaces_never_appends() {
+        let e = ScreeningEngine::new();
+        e.load_lines("JOHN DOE|TEST|LOCAL\nJANE DOE|TEST|LOCAL\n");
+        assert_eq!(e.len(), 2);
+        e.load_lines("ONLY ONE|TEST|LOCAL\n");
+        assert_eq!(e.len(), 1, "reload must replace, not append");
+        let (s, _) = e.screen("John Doe");
+        assert!(s < 0.85, "removed entry must not match after reload: {s}");
+    }
+
+    #[test]
+    fn stats_track_count_and_hash() {
+        let e = engine();
+        let (n1, h1) = e.stats();
+        assert_eq!(n1, 3);
+        e.load_lines("JOHN DOE|TEST|LOCAL\n");
+        let (n2, h2) = e.stats();
+        assert_eq!(n2, 1);
+        assert_ne!(h1, h2, "list hash must change with content");
+    }
+
+    #[test]
+    fn jaro_winkler_prefix_boost() {
+        assert!(jaro_winkler("MARTHA", "MARHTA") > jaro("MARTHA", "MARHTA"));
+    }
+
+    #[test]
+    fn normalize_strips_punctuation() {
+        assert_eq!(normalize("  okafor,  chinwe-ada "), "OKAFOR CHINWE ADA");
     }
 }

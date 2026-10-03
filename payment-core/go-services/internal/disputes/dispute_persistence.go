@@ -35,7 +35,7 @@ func (s *DisputeService) ensureSchema() error {
 	defer cancel()
 
 	const schema = `
-	CREATE TABLE IF NOT EXISTS disputes (
+	CREATE TABLE IF NOT EXISTS go_disputes (
 		id              TEXT PRIMARY KEY,
 		type            TEXT NOT NULL,
 		status          TEXT NOT NULL DEFAULT 'open',
@@ -58,10 +58,10 @@ func (s *DisputeService) ensureSchema() error {
 		created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 		updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
-	CREATE INDEX IF NOT EXISTS idx_disputes_status ON disputes(status);
-	CREATE INDEX IF NOT EXISTS idx_disputes_merchant ON disputes(merchant_id);
-	CREATE INDEX IF NOT EXISTS idx_disputes_customer ON disputes(customer_id);
-	CREATE INDEX IF NOT EXISTS idx_disputes_created ON disputes(created_at DESC);
+	CREATE INDEX IF NOT EXISTS idx_disputes_status ON go_disputes(status);
+	CREATE INDEX IF NOT EXISTS idx_disputes_merchant ON go_disputes(merchant_id);
+	CREATE INDEX IF NOT EXISTS idx_disputes_customer ON go_disputes(customer_id);
+	CREATE INDEX IF NOT EXISTS idx_disputes_created ON go_disputes(created_at DESC);
 	`
 	_, err := s.db.ExecContext(ctx, schema)
 	return err
@@ -75,7 +75,7 @@ func (s *DisputeService) loadState() error {
 		transaction_id, customer_id, merchant_id, amount, currency, reason,
 		description, evidence, timeline, assigned_to, resolution, metadata,
 		due_date, escalated_at, resolved_at, created_at, updated_at
-		FROM disputes`)
+		FROM go_disputes`)
 	if err != nil {
 		return err
 	}
@@ -134,7 +134,7 @@ func (s *DisputeService) persistDispute(d *Dispute) {
 	resolution, _ := json.Marshal(d.Resolution)
 	metadata, _ := json.Marshal(d.Metadata)
 
-	s.db.ExecContext(ctx, `INSERT INTO disputes
+	s.db.ExecContext(ctx, `INSERT INTO go_disputes
 		(id, type, status, priority, transaction_id, customer_id, merchant_id,
 		 amount, currency, reason, description, evidence, timeline, assigned_to,
 		 resolution, metadata, due_date, escalated_at, resolved_at, created_at, updated_at)

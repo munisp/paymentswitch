@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"time"
 )
@@ -584,4 +585,24 @@ type KYBStatusResponse struct {
 	Decision         *KYBDecision   `json:"decision,omitempty"`
 	CreatedAt        time.Time      `json:"created_at"`
 	UpdatedAt        time.Time      `json:"updated_at"`
+}
+
+// LogKYBNotifier is a KYBNotifier that logs notifications. Used when no
+// external notification service is configured — events are never dropped
+// silently, they land in the service log for the on-call channel to pick up.
+type LogKYBNotifier struct{}
+
+func (LogKYBNotifier) NotifyDocumentRequired(ctx context.Context, caseID string, docType DocumentType) error {
+	log.Printf("[kyb] document required: case=%s type=%s", caseID, docType)
+	return nil
+}
+
+func (LogKYBNotifier) NotifyManualReviewRequired(ctx context.Context, caseID string, reason string) error {
+	log.Printf("[kyb] manual review required: case=%s reason=%s", caseID, reason)
+	return nil
+}
+
+func (LogKYBNotifier) NotifyKYBComplete(ctx context.Context, caseID string, decision *KYBDecision) error {
+	log.Printf("[kyb] case complete: case=%s decision=%+v", caseID, decision)
+	return nil
 }

@@ -34,7 +34,7 @@ func (e *CardProcessingEngine) ensureSchema() error {
 	defer cancel()
 
 	const schema = `
-	CREATE TABLE IF NOT EXISTS issued_cards (
+	CREATE TABLE IF NOT EXISTS go_issued_cards (
 		id              TEXT PRIMARY KEY,
 		tokenized_pan   TEXT NOT NULL,
 		last4           TEXT NOT NULL,
@@ -52,7 +52,7 @@ func (e *CardProcessingEngine) ensureSchema() error {
 		is_3ds_enrolled BOOLEAN DEFAULT TRUE
 	);
 
-	CREATE TABLE IF NOT EXISTS card_transactions (
+	CREATE TABLE IF NOT EXISTS go_card_transactions (
 		id              TEXT PRIMARY KEY,
 		auth_code       TEXT,
 		rrn             TEXT,
@@ -94,7 +94,7 @@ func (e *CardProcessingEngine) ensureSchema() error {
 		resolution      TEXT
 	);
 
-	CREATE INDEX IF NOT EXISTS idx_card_txn_processed ON card_transactions(processed_at DESC);
+	CREATE INDEX IF NOT EXISTS idx_card_txn_processed ON go_card_transactions(processed_at DESC);
 	CREATE INDEX IF NOT EXISTS idx_chargebacks_status ON card_chargebacks(status);
 	`
 	_, err := e.db.ExecContext(ctx, schema)
@@ -108,7 +108,7 @@ func (e *CardProcessingEngine) loadState() error {
 	rows, err := e.db.QueryContext(ctx, `SELECT id, tokenized_pan, last4, scheme,
 		type, issuer_bank_code, issuer_bank_name, holder_name, expiry_month,
 		expiry_year, status, daily_limit, monthly_limit, issued_at, is_3ds_enrolled
-		FROM issued_cards`)
+		FROM go_issued_cards`)
 	if err != nil {
 		return err
 	}
@@ -132,7 +132,7 @@ func (e *CardProcessingEngine) loadState() error {
 		card_token_id, card_last4, scheme, merchant_id, merchant_name,
 		merchant_category, terminal_id, channel, amount, currency, fee_amount,
 		status, decline_reason, is_3ds_verified, risk_score, issuer_response,
-		processed_at FROM card_transactions ORDER BY processed_at DESC LIMIT 10000`)
+		processed_at FROM go_card_transactions ORDER BY processed_at DESC LIMIT 10000`)
 	if err != nil {
 		return err
 	}
@@ -160,7 +160,7 @@ func (e *CardProcessingEngine) persistCard(c *IssuedCard) {
 	ctx, cancel := context.WithTimeout(context.Background(), persistenceTimeout)
 	defer cancel()
 
-	e.db.ExecContext(ctx, `INSERT INTO issued_cards
+	e.db.ExecContext(ctx, `INSERT INTO go_issued_cards
 		(id, tokenized_pan, last4, scheme, type, issuer_bank_code, issuer_bank_name,
 		 holder_name, expiry_month, expiry_year, status, daily_limit, monthly_limit,
 		 issued_at, is_3ds_enrolled)
@@ -178,7 +178,7 @@ func (e *CardProcessingEngine) persistTransaction(t *CardTransaction) {
 	ctx, cancel := context.WithTimeout(context.Background(), persistenceTimeout)
 	defer cancel()
 
-	e.db.ExecContext(ctx, `INSERT INTO card_transactions
+	e.db.ExecContext(ctx, `INSERT INTO go_card_transactions
 		(id, auth_code, rrn, stan, type, card_token_id, card_last4, scheme,
 		 merchant_id, merchant_name, merchant_category, terminal_id, channel,
 		 amount, currency, fee_amount, status, decline_reason, is_3ds_verified,

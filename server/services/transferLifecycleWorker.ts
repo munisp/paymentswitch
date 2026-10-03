@@ -124,19 +124,24 @@ async function processTransferStep(db: any, transfer: any): Promise<void> {
             details = 'Compliance clear';
           }
         } else {
-          // Service unavailable — use pass-through for now, log warning
-          log.warn({ transferId: transfer.id }, 'Sanctions service unavailable — applying pass-through screening');
+          // Service unavailable — FAIL CLOSED. We never write a 'clear'
+          // decision without a real screening result; that would fabricate
+          // compliance evidence. Park the transfer for retry/manual review.
+          log.error({ transferId: transfer.id }, 'Sanctions service unavailable — transfer held (fail-closed, no screening recorded)');
           await db.insert(complianceScreenings).values({
             transferId: transfer.id,
             participantId: transfer.participantId,
             screeningType: 'sanctions',
-            listChecked: 'LOCAL_RULES',
+            listChecked: 'UNAVAILABLE',
             matchScore: '0.0000',
-            decision: 'clear',
+            decision: 'escalated',
           });
-          await db.update(outboundTransfers).set({ complianceResult: 'clear' })
-            .where(eq(outboundTransfers.id, transfer.id));
-          details = 'Compliance clear (local rules — Go service unavailable)';
+          await db.update(outboundTransfers).set({
+            status: 'manual_review',
+            complianceResult: 'pending_screening',
+          }).where(eq(outboundTransfers.id, transfer.id));
+          details = 'Screening service unavailable — held for manual review (fail-closed)';
+          success = false;
         }
         break;
       }

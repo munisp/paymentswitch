@@ -32,7 +32,7 @@ func (q *ExceptionQueue) ensureSchema() error {
 	defer cancel()
 
 	const schema = `
-	CREATE TABLE IF NOT EXISTS reconciliation_exceptions (
+	CREATE TABLE IF NOT EXISTS go_reconciliation_exceptions (
 		id              TEXT PRIMARY KEY,
 		type            TEXT NOT NULL,
 		transaction_id  TEXT NOT NULL,
@@ -46,9 +46,9 @@ func (q *ExceptionQueue) ensureSchema() error {
 		resolution      TEXT,
 		assigned_to     TEXT
 	);
-	CREATE INDEX IF NOT EXISTS idx_recon_exc_status ON reconciliation_exceptions(status);
-	CREATE INDEX IF NOT EXISTS idx_recon_exc_severity ON reconciliation_exceptions(severity);
-	CREATE INDEX IF NOT EXISTS idx_recon_exc_created ON reconciliation_exceptions(created_at DESC);
+	CREATE INDEX IF NOT EXISTS idx_recon_exc_status ON go_reconciliation_exceptions(status);
+	CREATE INDEX IF NOT EXISTS idx_recon_exc_severity ON go_reconciliation_exceptions(severity);
+	CREATE INDEX IF NOT EXISTS idx_recon_exc_created ON go_reconciliation_exceptions(created_at DESC);
 	`
 	_, err := q.db.ExecContext(ctx, schema)
 	return err
@@ -61,7 +61,7 @@ func (q *ExceptionQueue) loadState() error {
 	rows, err := q.db.QueryContext(ctx, `SELECT id, type, transaction_id, db_amount,
 		ledger_amount, difference, severity, status, created_at, resolved_at,
 		resolution, assigned_to
-		FROM reconciliation_exceptions
+		FROM go_reconciliation_exceptions
 		WHERE status != 'resolved'
 		ORDER BY created_at ASC`)
 	if err != nil {
@@ -113,7 +113,7 @@ func (q *ExceptionQueue) persistDiscrepancy(d *Discrepancy) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	q.db.ExecContext(ctx, `INSERT INTO reconciliation_exceptions
+	q.db.ExecContext(ctx, `INSERT INTO go_reconciliation_exceptions
 		(id, type, transaction_id, db_amount, ledger_amount, difference,
 		 severity, status, created_at, resolved_at, resolution, assigned_to)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)

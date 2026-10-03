@@ -5,6 +5,7 @@ import type { Merchant, PaymentSession } from "../../drizzle/schema";
 import { getMerchantsByUserId } from "../db";
 import { logger } from "../lib/logger";
 import { recordPaymentRoute } from "../observability/metrics";
+import { getTransactionalOutbox } from "../messaging/transactionalOutbox";
 import {
   authorizationHeaders,
   getTraceContext,
@@ -536,13 +537,53 @@ export function createPaymentRestRouter(
       });
 
       let payment = admitted.payment;
-      await dependencies.writeRelationship({
-        entityType: "payment",
-        entityId: payment.sessionId,
-        relation: "merchant",
-        subjectType: "merchant",
-        subjectId: String(merchant.id),
-      });
+      try {
+        await dependencies.writeRelationship({
+          entityType: "payment",
+          entityId: payment.sessionId,
+          relation: "merchant",
+          subjectType: "merchant",
+          subjectId: String(merchant.id),
+        });
+      } catch (permifyError) {
+        // Compensation: the admission row is committed but the authorization
+        // relationship is missing. Flag the payment for reconciliation and
+        // persist a durable repair event so the relationship is retried — a
+        // Permify outage must never leave an orphaned, unauthorized payment.
+        logger.error(
+          { err: permifyError, sessionId: payment.sessionId },
+          "Permify writeRelationship failed after admission; queueing repair"
+        );
+        try {
+          await repository.markReconciliationRequiredForTenant(
+            principal.tenantId,
+            payment.sessionId
+          );
+          await getTransactionalOutbox().addMessage({
+            aggregateType: "payment",
+            aggregateId: payment.sessionId,
+            eventType: "permify.relationship.repair",
+            payload: {
+              entityType: "payment",
+              entityId: payment.sessionId,
+              relation: "merchant",
+              subjectType: "merchant",
+              subjectId: String(merchant.id),
+            },
+            destination: "permify",
+          });
+        } catch (compensationError) {
+          logger.error(
+            { err: compensationError, sessionId: payment.sessionId },
+            "Permify compensation persistence failed"
+          );
+        }
+        response.status(503).json({
+          error: "authorization_service_unavailable",
+          message: "Payment admitted but authorization grant is pending; retry the request with the same Idempotency-Key.",
+        });
+        return;
+      }
       if (admitted.created && !command.requiresApproval && !payment.workflowId) {
         const dispatch = await repository.claimWorkflowDispatch(
           principal.tenantId,

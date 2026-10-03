@@ -1,6 +1,7 @@
 package encryption
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -8,9 +9,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -422,42 +427,93 @@ func (v *VaultKeyManager) GenerateDataKey(ctx context.Context, keyID string) (*D
 }
 
 // EncryptDataKey encrypts a data key using Vault Transit or local AES-GCM fallback
+// vaultTransit calls the Vault Transit secrets engine over HTTPS.
+// endpoint is e.g. "encrypt/{key}" or "decrypt/{key}".
+func (v *VaultKeyManager) vaultTransit(ctx context.Context, endpoint string, payload map[string]string) (map[string]interface{}, error) {
+	if v.vaultAddr == "" || v.vaultToken == "" {
+		return nil, errors.New("vault not configured")
+	}
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		fmt.Sprintf("%s/v1/%s/%s", v.vaultAddr, v.transitPath, endpoint),
+		bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Vault-Token", v.vaultToken)
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("vault transit unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("vault transit status %d: %s", resp.StatusCode, string(b))
+	}
+	var out struct {
+		Data map[string]interface{} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Data, nil
+}
+
+// EncryptDataKey encrypts via Vault Transit when configured; otherwise a
+// local envelope keyed by a REAL secret from env (PAYGATE_LOCAL_KEK), never
+// the key ID (which is not a secret). The insecure PBKDF2(keyID) path is removed.
 func (v *VaultKeyManager) EncryptDataKey(ctx context.Context, masterKeyID string, dataKey []byte) ([]byte, error) {
-	// When VAULT_ADDR is configured, calls Vault Transit API:
-	// POST /v1/transit/encrypt/{masterKeyID}
-	// Otherwise, uses local PBKDF2-derived AES-256-GCM (suitable for single-node deployments)
-
-	// Derive encryption key from master key ID via PBKDF2 (100k iterations, SHA-256)
-	derivedKey := pbkdf2.Key([]byte(masterKeyID), []byte("paygate-salt"), 100000, 32, sha256.New)
-
+	if v.vaultAddr != "" && v.vaultToken != "" {
+		data, err := v.vaultTransit(ctx, "encrypt/"+masterKeyID, map[string]string{
+			"plaintext": base64.StdEncoding.EncodeToString(dataKey),
+		})
+		if err != nil {
+			return nil, err
+		}
+		ct, _ := data["ciphertext"].(string) // "vault:v1:..."
+		return []byte(ct), nil
+	}
+	// local envelope fallback — requires a real KEK from the environment
+	kek := os.Getenv("PAYGATE_LOCAL_KEK")
+	if len(kek) < 32 {
+		return nil, errors.New("PAYGATE_LOCAL_KEK (>=32 chars) required for local encryption fallback; refusing to derive a key from the non-secret key ID")
+	}
+	derivedKey := pbkdf2.Key([]byte(kek), []byte("paygate-kek-v1"), 210000, 32, sha256.New)
 	block, err := aes.NewCipher(derivedKey)
 	if err != nil {
 		return nil, err
 	}
-
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
 		return nil, err
 	}
-
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, err
 	}
-
-	ciphertext := gcm.Seal(nonce, nonce, dataKey, nil)
-	return ciphertext, nil
+	return gcm.Seal(nonce, nonce, dataKey, nil), nil
 }
 
-// DecryptDataKey decrypts a data key using Vault Transit or local AES-GCM fallback
+// DecryptDataKey decrypts a data key using Vault Transit or local envelope.
 func (v *VaultKeyManager) DecryptDataKey(ctx context.Context, masterKeyID string, encryptedKey []byte) ([]byte, error) {
-	// When VAULT_ADDR is configured, calls Vault Transit API:
-	// POST /v1/transit/decrypt/{masterKeyID}
-	// Otherwise, uses local PBKDF2-derived AES-256-GCM
-
-	// Derive encryption key from master key ID via PBKDF2 (100k iterations, SHA-256)
-	derivedKey := pbkdf2.Key([]byte(masterKeyID), []byte("paygate-salt"), 100000, 32, sha256.New)
-
+	// Vault Transit ciphertexts are prefixed "vault:vN:"
+	if strings.HasPrefix(string(encryptedKey), "vault:") {
+		data, err := v.vaultTransit(ctx, "decrypt/"+masterKeyID, map[string]string{
+			"ciphertext": string(encryptedKey),
+		})
+		if err != nil {
+			return nil, err
+		}
+		pt, _ := data["plaintext"].(string)
+		return base64.StdEncoding.DecodeString(pt)
+	}
+	kek := os.Getenv("PAYGATE_LOCAL_KEK")
+	if len(kek) < 32 {
+		return nil, errors.New("PAYGATE_LOCAL_KEK required for local decryption fallback")
+	}
+	derivedKey := pbkdf2.Key([]byte(kek), []byte("paygate-kek-v1"), 210000, 32, sha256.New)
 	block, err := aes.NewCipher(derivedKey)
 	if err != nil {
 		return nil, err
@@ -478,11 +534,32 @@ func (v *VaultKeyManager) DecryptDataKey(ctx context.Context, masterKeyID string
 	return gcm.Open(nil, nonce, ciphertext, nil)
 }
 
-// RotateKey rotates a key in Vault
+// RotateKey rotates a key. Via Vault Transit when configured (POST
+// /v1/transit/keys/{keyID}/rotate); the local KEK envelope cannot rotate
+// in place and returns an explicit error instead of a silent no-op.
 func (v *VaultKeyManager) RotateKey(ctx context.Context, keyID string) error {
-	// In production, this would call Vault Transit API
-	// POST /v1/transit/keys/{keyID}/rotate
-	return nil
+	if v.vaultAddr != "" && v.vaultToken != "" {
+		body, _ := json.Marshal(map[string]string{})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			fmt.Sprintf("%s/v1/%s/keys/%s/rotate", v.vaultAddr, v.transitPath, keyID),
+			bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("X-Vault-Token", v.vaultToken)
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("vault rotate unreachable: %w", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+			b, _ := io.ReadAll(resp.Body)
+			return fmt.Errorf("vault rotate status %d: %s", resp.StatusCode, string(b))
+		}
+		return nil
+	}
+	return errors.New("key rotation requires Vault Transit; local KEK envelope does not support in-place rotation — re-encrypt with a new PAYGATE_LOCAL_KEK")
 }
 
 // generateKeyID generates a unique key ID

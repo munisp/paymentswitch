@@ -59,11 +59,33 @@ type TrustedDeviceService struct {
 }
 
 func NewTrustedDeviceService(db *sql.DB) *TrustedDeviceService {
-	return &TrustedDeviceService{
+	s := &TrustedDeviceService{
 		db:        db,
 		devices:   make(map[int64][]*TrustedDevice),
 		idCounter: 1,
 	}
+	// R9: hydrate from Postgres so restarts never re-trust revoked devices.
+	if db != nil {
+		if err := EnsureAuthStateTables(db); err != nil {
+			panic(fmt.Sprintf("trusted device persistence unavailable: %v", err))
+		}
+		if loaded, err := loadTrustedDevices(db); err == nil {
+			s.devices = loaded
+		}
+		if maxID, err := maxDeviceID(db); err == nil {
+			s.idCounter = maxID + 1
+		}
+	}
+	return s
+}
+
+// persist write-throughs a device record; trust state must not exist only
+// in memory.
+func (s *TrustedDeviceService) persist(d *TrustedDevice) error {
+	if s.db == nil {
+		return nil
+	}
+	return persistTrustedDevice(s.db, d)
 }
 
 func GenerateDeviceFingerprint(userAgent string, additionalData map[string]interface{}) string {
@@ -119,6 +141,7 @@ func (s *TrustedDeviceService) TrustDevice(params TrustDeviceParams) *TrustDevic
 			device.IsActive &&
 			time.Now().Before(device.ExpiresAt) {
 			device.LastUsedAt = time.Now()
+			_ = s.persist(device)
 			return &TrustDeviceResult{
 				Success:  true,
 				DeviceID: device.ID,
@@ -150,6 +173,18 @@ func (s *TrustedDeviceService) TrustDevice(params TrustDeviceParams) *TrustDevic
 	s.idCounter++
 	s.devices[params.UserID] = append(s.devices[params.UserID], newDevice)
 
+	if err := s.persist(newDevice); err != nil {
+		// fail closed: never report a device trusted that we could not record
+		devs := s.devices[params.UserID]
+		for i, d := range devs {
+			if d.ID == newDevice.ID {
+				s.devices[params.UserID] = append(devs[:i], devs[i+1:]...)
+				break
+			}
+		}
+		return &TrustDeviceResult{Success: false, Error: "trusted device service unavailable, please retry"}
+	}
+
 	return &TrustDeviceResult{
 		Success:  true,
 		DeviceID: newDevice.ID,
@@ -166,6 +201,7 @@ func (s *TrustedDeviceService) VerifyTrustedDevice(userID int64, deviceFingerpri
 			device.IsActive &&
 			time.Now().Before(device.ExpiresAt) {
 			device.LastUsedAt = time.Now()
+			_ = s.persist(device)
 			return &VerifyDeviceResult{
 				Trusted:  true,
 				DeviceID: device.ID,
@@ -200,6 +236,10 @@ func (s *TrustedDeviceService) RevokeTrustedDevice(userID, deviceID int64) *Trus
 	for _, device := range userDevices {
 		if device.ID == deviceID && device.UserID == userID {
 			device.IsActive = false
+			if err := s.persist(device); err != nil {
+				device.IsActive = true // roll back in-memory state
+				return &TrustDeviceResult{Success: false, Error: "revocation could not be persisted, please retry"}
+			}
 			return &TrustDeviceResult{
 				Success: true,
 			}
@@ -217,10 +257,21 @@ func (s *TrustedDeviceService) RevokeAllTrustedDevices(userID int64) *RevokeAllR
 	defer s.mu.Unlock()
 
 	count := 0
+	var revoked []*TrustedDevice
 	for _, device := range s.devices[userID] {
 		if device.IsActive {
 			device.IsActive = false
+			revoked = append(revoked, device)
 			count++
+		}
+	}
+	for _, device := range revoked {
+		if err := s.persist(device); err != nil {
+			// roll back: partial revocation of security state is worse than none
+			for _, d := range revoked {
+				d.IsActive = true
+			}
+			return &RevokeAllResult{Success: false, Count: 0, Error: "revocation could not be persisted, please retry"}
 		}
 	}
 
@@ -241,6 +292,7 @@ func (s *TrustedDeviceService) CleanupExpiredDevices() int {
 		for _, device := range devices {
 			if device.IsActive && now.After(device.ExpiresAt) {
 				device.IsActive = false
+				_ = s.persist(device)
 				count++
 			}
 		}
@@ -270,7 +322,7 @@ func (s *TrustedDeviceService) UpdateDeviceName(userID, deviceID int64, newName 
 	for _, device := range s.devices[userID] {
 		if device.ID == deviceID && device.UserID == userID {
 			device.DeviceName = newName
-			return nil
+			return s.persist(device)
 		}
 	}
 
@@ -284,7 +336,7 @@ func (s *TrustedDeviceService) ExtendDeviceTrust(userID, deviceID int64, additio
 	for _, device := range s.devices[userID] {
 		if device.ID == deviceID && device.UserID == userID && device.IsActive {
 			device.ExpiresAt = device.ExpiresAt.AddDate(0, 0, additionalDays)
-			return nil
+			return s.persist(device)
 		}
 	}
 

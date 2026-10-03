@@ -4,6 +4,10 @@ package highperf
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,6 +39,10 @@ type OutboxConfig struct {
 	Compression    string // Compression type: none, lz4, zstd (default: lz4)
 	RetryAttempts  int    // Retry attempts on failure (default: 3)
 	RetryBackoffMs int    // Backoff between retries (default: 100)
+	// SpillDir — when set, events that would be dropped on a full buffer are
+	// appended to per-topic spill files here and replayed by the flush loop.
+	// Empty preserves the legacy drop behaviour (with totalDropped counter).
+	SpillDir       string
 }
 
 // DefaultOutboxConfig returns optimized defaults
@@ -65,6 +73,10 @@ type KafkaOutbox struct {
 	totalSent    uint64
 	totalFailed  uint64
 	totalDropped uint64
+	totalSpilled uint64
+
+	// Spill files (durable overflow), guarded by spillMu
+	spillMu sync.Mutex
 
 	// Control
 	ctx    context.Context
@@ -174,6 +186,14 @@ func (o *KafkaOutbox) Emit(topic string, key []byte, value []byte, headers map[s
 
 	buffer := o.getOrCreateBuffer(topic)
 	if !buffer.Push(event) {
+		// Never silently drop a money-path event: spill to disk when a spill
+		// directory is configured; only then fall back to counted drops.
+		if o.config.SpillDir != "" {
+			if err := o.spill(topic, event); err == nil {
+				atomic.AddUint64(&o.totalSpilled, 1)
+				return nil
+			}
+		}
 		atomic.AddUint64(&o.totalDropped, 1)
 		return ErrBufferFull
 	}
@@ -236,9 +256,97 @@ func (o *KafkaOutbox) flushLoop() {
 		select {
 		case <-o.ctx.Done():
 			o.flushAll(sem)
+			o.replaySpill(sem)
 			return
 		case <-ticker.C:
 			o.flushAll(sem)
+			o.replaySpill(sem)
+		}
+	}
+}
+
+// spill appends an event to a per-topic spill file (JSON-lines, fsync'd).
+// Crash-safe overflow: replaySpill requeues these once Kafka catches up.
+func (o *KafkaOutbox) spill(topic string, event KafkaEvent) error {
+	o.spillMu.Lock()
+	defer o.spillMu.Unlock()
+	if err := os.MkdirAll(o.config.SpillDir, 0o750); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(o.config.SpillDir, topic+".spill"),
+		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	rec := spillRecord{
+		Topic: event.Topic, Key: event.Key, Value: event.Value,
+		Timestamp: event.Timestamp.UnixNano(),
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+type spillRecord struct {
+	Topic     string `json:"topic"`
+	Key       []byte `json:"key"`
+	Value     []byte `json:"value"`
+	Timestamp int64  `json:"ts"`
+}
+
+// replaySpill requeues spilled events when buffers have room, then truncates
+// the spill file. Bounded work per pass to keep the flush loop responsive.
+func (o *KafkaOutbox) replaySpill(sem chan struct{}) {
+	if o.config.SpillDir == "" {
+		return
+	}
+	o.spillMu.Lock()
+	defer o.spillMu.Unlock()
+	entries, err := os.ReadDir(o.config.SpillDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".spill") {
+			continue
+		}
+		topic := strings.TrimSuffix(e.Name(), ".spill")
+		path := filepath.Join(o.config.SpillDir, e.Name())
+		data, err := os.ReadFile(path)
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		buffer := o.getOrCreateBuffer(topic)
+		var remaining []byte
+		replayed := 0
+		for _, line := range strings.Split(string(data), "\n") {
+			if line == "" {
+				continue
+			}
+			var rec spillRecord
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				remaining = append(remaining, line+"\n"...)
+				continue
+			}
+			if replayed >= o.config.BatchSize || !buffer.Push(KafkaEvent{
+				Topic: rec.Topic, Key: rec.Key, Value: rec.Value,
+				Headers: map[string][]byte{}, Timestamp: time.Unix(0, rec.Timestamp),
+			}) {
+				remaining = append(remaining, line+"\n"...)
+				continue
+			}
+			replayed++
+		}
+		if len(remaining) == 0 {
+			_ = os.Remove(path)
+		} else {
+			_ = os.WriteFile(path, remaining, 0o640)
 		}
 	}
 }

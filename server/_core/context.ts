@@ -11,6 +11,22 @@ export type TrpcContext = {
   session: { openId: string; appId: string; name: string; twoFactorVerified: boolean } | null;
 };
 
+
+/**
+ * Dev-auth is a developer convenience that MUST never grant elevated roles
+ * implicitly. Allowed only when ALL hold: non-production NODE_ENV,
+ * ENABLE_DEV_AUTH=true, and the request carries the x-dev-role header from
+ * loopback. Admin/CBN dev roles additionally require ALLOW_DEV_ADMIN=true so
+ * an accidentally-enabled dev flag cannot mint unauditable admin writes.
+ */
+function isDevAuthAllowed(): boolean {
+  return process.env.NODE_ENV !== 'production'
+    && process.env.ENABLE_DEV_AUTH === 'true';
+}
+function isDevAdminAllowed(): boolean {
+  return isDevAuthAllowed() && process.env.ALLOW_DEV_ADMIN === 'true';
+}
+
 export async function createContext(
   opts: CreateExpressContextOptions
 ): Promise<TrpcContext> {
@@ -40,8 +56,9 @@ export async function createContext(
     // In development with ENABLE_DEV_AUTH=true (no Keycloak/DB), provide a default participant user
     // so the platform can be demonstrated with seed data.
     // SECURITY: Dev auth is DISABLED by default. Must be explicitly enabled.
-    if (process.env.NODE_ENV !== 'production' && process.env.ENABLE_DEV_AUTH === 'true' && !user) {
-      const devRole = (opts.req.headers['x-dev-role'] as string) || 'participant';
+    if (isDevAuthAllowed() && !user) {
+      const requestedRole = (opts.req.headers['x-dev-role'] as string) || 'participant';
+      const devRole = (requestedRole === 'admin' || requestedRole === 'cbn') && !isDevAdminAllowed() ? 'participant' : requestedRole;
       const allowedRoles = ['participant', 'admin', 'cbn'];
       const safeRole = allowedRoles.includes(devRole) ? devRole : 'participant';
       const devUserId = safeRole === 'admin' || safeRole === 'cbn' ? 200 : 101;
@@ -67,8 +84,9 @@ export async function createContext(
 
   // Development fallback: if no auth succeeded and dev auth is explicitly enabled
   // SECURITY: Requires ENABLE_DEV_AUTH=true. Never enabled in production.
-  if (!user && process.env.NODE_ENV !== 'production' && process.env.ENABLE_DEV_AUTH === 'true') {
-    const devRole = (opts.req.headers['x-dev-role'] as string) || 'participant';
+  if (!user && isDevAuthAllowed()) {
+    const requestedRole = (opts.req.headers['x-dev-role'] as string) || 'participant';
+      const devRole = (requestedRole === 'admin' || requestedRole === 'cbn') && !isDevAdminAllowed() ? 'participant' : requestedRole;
     const allowedRoles = ['participant', 'admin', 'cbn'];
     const safeRole = allowedRoles.includes(devRole) ? devRole : 'participant';
     const devUserId = safeRole === 'admin' || safeRole === 'cbn' ? 200 : 101;

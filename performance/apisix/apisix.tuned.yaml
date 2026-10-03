@@ -1,0 +1,64 @@
+# APISIX gateway tuning (config.yaml overlay)
+# Targets: added gateway latency p99 < 8ms
+apisix:
+  node_listen: 9080
+  enable_admin: false            # admin API on separate listener/port in prod
+  enable_http2: true
+  enable_reuseport: true
+  proxy_cache:
+    cache_ttl: 10s
+    zones:
+      - name: fx_rate_cache
+        memory_size: 64m
+  show_upstream_status_in_response_header: false
+
+nginx_config:
+  worker_processes: auto
+  worker_connections: 16384
+  worker_rlimit_nofile: 65536
+  event:
+    worker_connections: 16384
+  http:
+    sendfile: true
+    tcp_nopush: true
+    tcp_nodelay: true
+    keepalive_timeout: 75s
+    keepalive_requests: 10000
+    client_body_timeout: 10s
+    client_header_timeout: 10s
+    client_max_body_size: 2m
+    proxy_connect_timeout: 2s
+    proxy_read_timeout: 10s
+    proxy_send_timeout: 10s
+    lua_shared_dict:
+      prometheus-metrics: 32m
+      plugin-limit-req: 32m
+      plugin-limit-count: 32m
+      plugin-limit-conn: 32m
+    upstream:
+      keepalive: 512             # idle keepalive conns to upstreams
+      keepalive_timeout: 60s
+      keepalive_requests: 10000
+
+plugins:
+  # Latency-critical order: auth first (local verify), then limits, then route
+  - jwt-auth                   # Keycloak RS256 — cache JWKS 5 min
+  - limit-count                # Redis-backed quotas
+  - limit-req                  # burst shaping
+  - prometheus
+  - batch-requests             # off the hot path
+  - response-rewrite
+  - proxy-rewrite
+  - ip-restriction
+  - ua-restriction
+  - gzip
+
+plugin_attr:
+  prometheus:
+    export_uri: /apisix/prometheus/metrics
+    enable_export_server: false
+  jwt-auth:
+    jwks_cache_ttl: 300s       # avoid per-request IdP round trip
+  log-rotate:
+    interval: 3600
+    max_kept: 48

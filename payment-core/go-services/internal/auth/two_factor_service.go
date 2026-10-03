@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/hex"
@@ -68,6 +69,7 @@ type TwoFactorService struct {
 	attempts     map[int64]*TwoFactorAttempt
 	smsService   SMSService
 	httpClient   *http.Client
+	db           *sql.DB
 }
 
 func NewTwoFactorService(appName, issuer string) *TwoFactorService {
@@ -81,6 +83,36 @@ func NewTwoFactorService(appName, issuer string) *TwoFactorService {
 			Timeout: 30 * time.Second,
 		},
 	}
+}
+
+// SetPersistenceDB enables Postgres write-through for 2FA rate-limit state
+// (R9). With a DB attached, lockouts survive restarts and are shared across
+// replicas; without one the service falls back to in-memory (dev only) and
+// persistence errors fail closed by locking the account out.
+func (s *TwoFactorService) SetPersistenceDB(db *sql.DB) error {
+	if db == nil {
+		return nil
+	}
+	if err := EnsureAuthStateTables(db); err != nil {
+		return fmt.Errorf("2fa persistence unavailable: %w", err)
+	}
+	loaded, err := loadTwoFactorAttempts(db)
+	if err != nil {
+		return fmt.Errorf("2fa state hydration failed: %w", err)
+	}
+	s.mu.Lock()
+	s.db = db
+	s.attempts = loaded
+	s.mu.Unlock()
+	return nil
+}
+
+// persistAttempt write-throughs attempt state when a DB is attached.
+func (s *TwoFactorService) persistAttempt(a *TwoFactorAttempt) error {
+	if s.db == nil {
+		return nil
+	}
+	return persistTwoFactorAttempt(s.db, a)
 }
 
 func (s *TwoFactorService) SetSMSService(smsService SMSService) {
@@ -318,6 +350,7 @@ func (s *TwoFactorService) CheckRateLimit(userID int64) *RateLimitResult {
 	if attempt.Attempts >= 5 {
 		lockedUntil := now.Add(30 * time.Minute)
 		attempt.LockedUntil = &lockedUntil
+		_ = s.persistAttempt(attempt)
 		return &RateLimitResult{
 			Allowed:           false,
 			RemainingAttempts: 0,
@@ -359,6 +392,12 @@ func (s *TwoFactorService) RecordAttempt(userID int64, success bool) {
 	}
 
 	attempt.LastAttempt = now
+	if err := s.persistAttempt(attempt); err != nil {
+		// fail closed: an unrecorded failed attempt must not reset brute-force
+		// protection — lock the user out until persistence recovers.
+		lockedUntil := now.Add(30 * time.Minute)
+		attempt.LockedUntil = &lockedUntil
+	}
 }
 
 func (s *TwoFactorService) CleanupRateLimits() {
@@ -371,6 +410,9 @@ func (s *TwoFactorService) CleanupRateLimits() {
 	for userID, attempt := range s.attempts {
 		if attempt.LastAttempt.Before(fifteenMinutesAgo) && attempt.LockedUntil == nil {
 			delete(s.attempts, userID)
+			if s.db != nil {
+				_ = deleteTwoFactorAttempt(s.db, userID)
+			}
 		}
 	}
 }
@@ -390,4 +432,7 @@ func (s *TwoFactorService) ResetAttempts(userID int64) {
 	defer s.mu.Unlock()
 
 	delete(s.attempts, userID)
+	if s.db != nil {
+		_ = deleteTwoFactorAttempt(s.db, userID)
+	}
 }

@@ -111,7 +111,7 @@ func (m *SettlementWindowManager) CreateSettlementWindow(ctx context.Context, re
 
 	// Close any existing open window
 	_, err := m.db.ExecContext(ctx, `
-		UPDATE settlement_windows 
+		UPDATE mojaloop_settlement_windows 
 		SET state = 'CLOSED', changed_date = $1, closed_date = $1
 		WHERE state = 'OPEN'
 	`, time.Now())
@@ -123,7 +123,7 @@ func (m *SettlementWindowManager) CreateSettlementWindow(ctx context.Context, re
 	now := time.Now()
 	var windowID int64
 	err = m.db.QueryRowContext(ctx, `
-		INSERT INTO settlement_windows (state, reason, created_date, changed_date)
+		INSERT INTO mojaloop_settlement_windows (state, reason, created_date, changed_date)
 		VALUES ('OPEN', $1, $2, $2)
 		RETURNING settlement_window_id
 	`, reason, now).Scan(&windowID)
@@ -147,7 +147,7 @@ func (m *SettlementWindowManager) CloseSettlementWindow(ctx context.Context, win
 
 	now := time.Now()
 	result, err := m.db.ExecContext(ctx, `
-		UPDATE settlement_windows 
+		UPDATE mojaloop_settlement_windows 
 		SET state = 'CLOSED', reason = $1, changed_date = $2, closed_date = $2
 		WHERE settlement_window_id = $3 AND state = 'OPEN'
 	`, reason, now, windowID)
@@ -167,7 +167,7 @@ func (m *SettlementWindowManager) CloseSettlementWindow(ctx context.Context, win
 func (m *SettlementWindowManager) GetSettlementWindow(ctx context.Context, windowID int64) (*SettlementWindow, error) {
 	row := m.db.QueryRowContext(ctx, `
 		SELECT settlement_window_id, state, reason, created_date, changed_date, closed_date, settled_date
-		FROM settlement_windows
+		FROM mojaloop_settlement_windows
 		WHERE settlement_window_id = $1
 	`, windowID)
 
@@ -312,7 +312,7 @@ func (m *SettlementWindowManager) CreateSettlement(ctx context.Context, windowID
 
 		// Update window state
 		_, err = m.db.ExecContext(ctx, `
-			UPDATE settlement_windows 
+			UPDATE mojaloop_settlement_windows 
 			SET state = 'PENDING_SETTLEMENT', changed_date = $1
 			WHERE settlement_window_id = $2
 		`, now, windowID)
@@ -428,7 +428,7 @@ func (m *SettlementWindowManager) GetSettlement(ctx context.Context, settlementI
 	// Get linked windows
 	rows, err := m.db.QueryContext(ctx, `
 		SELECT sw.settlement_window_id, sw.state, sw.reason, sw.created_date, sw.changed_date, sw.closed_date, sw.settled_date
-		FROM settlement_windows sw
+		FROM mojaloop_settlement_windows sw
 		JOIN settlement_settlement_window ssw ON sw.settlement_window_id = ssw.settlement_window_id
 		WHERE ssw.settlement_id = $1
 	`, settlementID)
@@ -569,7 +569,7 @@ func (m *SettlementWindowManager) ExecuteSettlement(ctx context.Context, settlem
 	// Update window states
 	for _, window := range settlement.SettlementWindows {
 		_, err = m.db.ExecContext(ctx, `
-			UPDATE settlement_windows 
+			UPDATE mojaloop_settlement_windows 
 			SET state = 'SETTLED', changed_date = $1, settled_date = $1
 			WHERE settlement_window_id = $2
 		`, now, window.SettlementWindowID)
@@ -609,7 +609,7 @@ func (m *SettlementWindowManager) AbortSettlement(ctx context.Context, settlemen
 	// Revert window states to closed
 	for _, window := range settlement.SettlementWindows {
 		_, err = m.db.ExecContext(ctx, `
-			UPDATE settlement_windows 
+			UPDATE mojaloop_settlement_windows 
 			SET state = 'CLOSED', changed_date = $1
 			WHERE settlement_window_id = $2
 		`, now, window.SettlementWindowID)
@@ -625,7 +625,7 @@ func (m *SettlementWindowManager) AbortSettlement(ctx context.Context, settlemen
 func (m *SettlementWindowManager) GetOpenSettlementWindow(ctx context.Context) (*SettlementWindow, error) {
 	row := m.db.QueryRowContext(ctx, `
 		SELECT settlement_window_id, state, reason, created_date, changed_date, closed_date, settled_date
-		FROM settlement_windows
+		FROM mojaloop_settlement_windows
 		WHERE state = 'OPEN'
 		ORDER BY created_date DESC
 		LIMIT 1
@@ -762,7 +762,7 @@ func (m *SettlementWindowManager) GenerateSettlementReport(ctx context.Context, 
 func SettlementWindowSchema() string {
 	return `
 -- Settlement windows table
-CREATE TABLE IF NOT EXISTS settlement_windows (
+CREATE TABLE IF NOT EXISTS mojaloop_settlement_windows (
     settlement_window_id SERIAL PRIMARY KEY,
     state VARCHAR(50) NOT NULL DEFAULT 'OPEN',
     reason TEXT,
@@ -773,8 +773,8 @@ CREATE TABLE IF NOT EXISTS settlement_windows (
 );
 
 -- Index for state queries
-CREATE INDEX IF NOT EXISTS idx_settlement_windows_state 
-ON settlement_windows(state);
+CREATE INDEX IF NOT EXISTS idx_mojaloop_settlement_windows_state 
+ON mojaloop_settlement_windows(state);
 
 -- Settlements table
 CREATE TABLE IF NOT EXISTS settlements (
@@ -792,7 +792,7 @@ ON settlements(state);
 CREATE TABLE IF NOT EXISTS settlement_settlement_window (
     settlement_settlement_window_id SERIAL PRIMARY KEY,
     settlement_id INTEGER NOT NULL REFERENCES settlements(settlement_id),
-    settlement_window_id INTEGER NOT NULL REFERENCES settlement_windows(settlement_window_id),
+    settlement_window_id INTEGER NOT NULL REFERENCES mojaloop_settlement_windows(settlement_window_id),
     created_date TIMESTAMP WITH TIME ZONE NOT NULL,
     UNIQUE(settlement_id, settlement_window_id)
 );

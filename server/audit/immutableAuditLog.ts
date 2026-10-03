@@ -115,11 +115,18 @@ export class ImmutableAuditLog extends EventEmitter {
     entry.signature = this.sign(entry.hash);
 
     auditLogCache.push(entry);
-    // Persist to database asynchronously — fire-and-forget with error logging
-    auditStore.set(entry.id, {
-      ...entry,
-      timestamp: entry.timestamp.toISOString(),
-    } as unknown as Record<string, unknown>).catch(() => {});
+    // Persist BEFORE returning — an audit entry that isn't durable isn't an
+    // audit entry. Callers must await log(); a DB failure surfaces as an
+    // error so money paths can decide to fail closed.
+    try {
+      await auditStore.set(entry.id, {
+        ...entry,
+        timestamp: entry.timestamp.toISOString(),
+      } as unknown as Record<string, unknown>);
+    } catch (err) {
+      this.emit('persistenceFailure', entry, err);
+      throw new Error(`audit persistence failed: ${(err as Error).message}`);
+    }
     this.emit('entryLogged', entry);
 
     if (params.eventType === 'security_event' || params.outcome === 'failure') {

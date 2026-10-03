@@ -72,6 +72,13 @@ export async function requireDb() {
   return db;
 }
 
+/** Raw pg pool for SQL-only tables not in the Drizzle schema (outbox_events etc.). */
+export async function getPool(): Promise<pg.Pool> {
+  await getDb();
+  if (!_pool) throw new Error("Database not available");
+  return _pool;
+}
+
 export async function upsertUser(user: InsertUser): Promise<void> {
   if (!user.sub) {
     throw new Error("User sub is required for upsert");

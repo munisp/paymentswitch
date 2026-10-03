@@ -1,0 +1,10 @@
+[package]
+name = "fx-pricing-engine"
+version = "1.0.0"
+edition = "2021"
+description = "Fixed-point FX pricing engine for eNaira bridge and intra-Africa corridors. Std-only: no external dependencies."
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

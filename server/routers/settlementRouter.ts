@@ -185,22 +185,26 @@ export const settlementRouter = router({
       }
       const settlementId = `STL-${randomUUID()}`;
       const settlementRef = `SET-${randomUUID()}`;
-      const inserted = await db.insert(settlementBatches).values({
-        settlementId,
-        participantId: participant.id,
-        bankCode: participant.shortCode,
-        bankName: participant.name,
-        channel: input.channel,
-        settlementWindow: input.window,
-        status: 'pending',
-        settlementRef,
-      }).returning();
-      const batch = inserted[0];
-      await db.insert(settlementEvents).values({
-        settlementBatchId: batch.id,
-        eventType: 'BATCH_OPENED',
-        eventPayload: { channel: input.channel, settlementWindow: input.window },
-        actorUserId: ctx.user.id,
+      // Batch + BATCH_OPENED event commit atomically — a crash between the two
+      // inserts would otherwise leave a batch with no audit trail.
+      const batch = await db.transaction(async (tx) => {
+        const inserted = await tx.insert(settlementBatches).values({
+          settlementId,
+          participantId: participant.id,
+          bankCode: participant.shortCode,
+          bankName: participant.name,
+          channel: input.channel,
+          settlementWindow: input.window,
+          status: 'pending',
+          settlementRef,
+        }).returning();
+        await tx.insert(settlementEvents).values({
+          settlementBatchId: inserted[0].id,
+          eventType: 'BATCH_OPENED',
+          eventPayload: { channel: input.channel, settlementWindow: input.window },
+          actorUserId: ctx.user.id,
+        });
+        return inserted[0];
       });
       log.info({ settlementId, participantId: participant.id, userId: ctx.user.id }, 'Settlement batch opened in PostgreSQL');
       return { success: true, settlementId, ref: settlementRef, status: 'pending' as const };
@@ -219,13 +223,16 @@ export const settlementRouter = router({
       if (batch.status === 'settled') {
         throw new TRPCError({ code: 'PRECONDITION_FAILED', message: 'A settled batch requires a correction workflow, not reconciliation retry.' });
       }
-      const updated = await db.update(settlementBatches).set({ status: 'processing', updatedAt: new Date() })
-        .where(eq(settlementBatches.id, batch.id)).returning();
-      await db.insert(settlementEvents).values({
-        settlementBatchId: batch.id,
-        eventType: 'RECONCILIATION_REQUESTED',
-        eventPayload: { reason: 'Awaiting authoritative TigerBeetle/Mojaloop reconciliation result' },
-        actorUserId: ctx.user.id,
+      const updated = await db.transaction(async (tx) => {
+        const rows2 = await tx.update(settlementBatches).set({ status: 'processing', updatedAt: new Date() })
+          .where(eq(settlementBatches.id, batch.id)).returning();
+        await tx.insert(settlementEvents).values({
+          settlementBatchId: batch.id,
+          eventType: 'RECONCILIATION_REQUESTED',
+          eventPayload: { reason: 'Awaiting authoritative TigerBeetle/Mojaloop reconciliation result' },
+          actorUserId: ctx.user.id,
+        });
+        return rows2;
       });
       log.info({ settlementId: input.id, userId: ctx.user.id }, 'Settlement reconciliation requested; no local settled state asserted');
       return { success: true, settlement: serializeBatch(updated[0]), status: 'processing' as const };

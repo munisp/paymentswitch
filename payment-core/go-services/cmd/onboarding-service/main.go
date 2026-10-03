@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -13,7 +14,9 @@ import (
 	"syscall"
 	"time"
 
+	_ "github.com/lib/pq"
 	. "github.com/payment-switch/go-services/internal/onboarding"
+	"github.com/payment-switch/go-services/internal/operations"
 	"github.com/payment-switch/go-services/pkg/middleware"
 )
 
@@ -55,6 +58,24 @@ func (s *OnboardingServer) Start() error {
 
 	// Stats
 	mux.HandleFunc("/api/v1/onboarding/stats", s.handleStats)
+
+	// Case management (KYC/KYB/FRAUD/AML queues) — Postgres-backed; closes
+	// the audit finding that admin KYC portals call /api/v1/kyc/cases* with
+	// no handler mounted. Refuses to mount without a database rather than
+	// losing regulatory cases in memory.
+	if dbURL := os.Getenv("DATABASE_URL"); dbURL != "" {
+		if db, err := sql.Open("postgres", dbURL); err == nil {
+			db.SetMaxOpenConns(10)
+			db.SetConnMaxLifetime(5 * time.Minute)
+			caseSvc := operations.NewCaseManagementService(db, operations.LogCaseNotifier{})
+			operations.NewCaseHTTPHandler(caseSvc, db).RegisterRoutes(mux)
+			log.Println("Case management API mounted at /api/v1/kyc/cases* and /api/v1/cases* (Postgres-backed)")
+		} else {
+			log.Printf("DATABASE_URL set but connection failed, case API not mounted: %v", err)
+		}
+	} else {
+		log.Println("DATABASE_URL unset — case management API not mounted (refusing in-memory regulatory state)")
+	}
 
 	// RBAC auth middleware — skips health/ready endpoints
 	rbac := middleware.NewRBACMiddleware(&middleware.RBACConfig{

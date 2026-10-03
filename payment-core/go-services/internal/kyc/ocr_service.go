@@ -259,8 +259,65 @@ func (s *OCRService) callDeepSeekOCR(imageData []byte, documentType DocumentType
 	return "", fmt.Errorf("OCR failed after %d attempts: %w", s.config.MaxRetries, lastErr)
 }
 
+// performLocalOCR routes to the self-hosted OpenKYC service (PaddleOCR PP-OCRv4
+// ONNX) instead of a cloud vendor — no per-call fees, PII never leaves the
+// platform. Falls back to an error only if OpenKYC is unreachable.
 func (s *OCRService) performLocalOCR(imageData []byte) (string, error) {
-	return "", fmt.Errorf("local OCR not implemented - use DeepSeek provider")
+	openkycURL := os.Getenv("OPENKYC_URL")
+	if openkycURL == "" {
+		openkycURL = "http://openkyc:8095"
+	}
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("document", "document.jpg")
+	if err != nil {
+		return "", fmt.Errorf("openkyc multipart: %w", err)
+	}
+	if _, err := part.Write(imageData); err != nil {
+		return "", fmt.Errorf("openkyc write image: %w", err)
+	}
+	_ = writer.WriteField("claims", "{}")
+	_ = writer.WriteField("with_vlm", "false") // OCR text only; VLM forensics is a separate step
+	if err := writer.Close(); err != nil {
+		return "", fmt.Errorf("openkyc close multipart: %w", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, openkycURL+"/v1/document/verify", &body)
+	if err != nil {
+		return "", fmt.Errorf("openkyc request: %w", err)
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("openkyc unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("openkyc status %d: %s", resp.StatusCode, string(b))
+	}
+
+	var out struct {
+		ExtractedFields map[string]string `json:"extractedFields"`
+		OCR             struct {
+			Lines int `json:"lines"`
+		} `json:"ocr"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", fmt.Errorf("openkyc decode: %w", err)
+	}
+	if out.OCR.Lines == 0 {
+		return "", fmt.Errorf("openkyc: no text extracted")
+	}
+	// Flatten extracted fields into a structured text blob for the caller
+	var sb strings.Builder
+	for k, v := range out.ExtractedFields {
+		sb.WriteString(fmt.Sprintf("%s: %s\n", k, v))
+	}
+	return sb.String(), nil
 }
 
 func (s *OCRService) getExtractionPrompt(documentType DocumentType) string {

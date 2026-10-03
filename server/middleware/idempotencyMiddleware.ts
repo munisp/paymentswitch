@@ -14,6 +14,9 @@
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { getStore } from '../lib/persistentStore';
+import { createChildLogger } from '../lib/logger';
+
+const log = createChildLogger('idempotency');
 
 interface IdempotencyRecord {
   requestHash: string;
@@ -171,7 +174,20 @@ export function idempotencyMiddleware(options: {
             expiresAt: new Date(Date.now() + IDEMPOTENCY_TTL_MS)
           };
 
-          persistentIdempotencyStore.set(compositeKey, record as unknown as Record<string, unknown>, IDEMPOTENCY_TTL_MS).catch(() => {});
+          // Persist BEFORE responding — a crash after response but before
+          // persistence would let a retry re-execute the payment. If the
+          // store fails we respond 503 instead of silently losing the record.
+          persistentIdempotencyStore.set(compositeKey, record as unknown as Record<string, unknown>, IDEMPOTENCY_TTL_MS)
+            .then(() => {
+              res.set('Idempotency-Key', idempotencyKey);
+              originalJson(body);
+            })
+            .catch((err) => {
+              log.error({ err }, 'idempotency record persistence failed — failing closed');
+              res.status(503).set('Retry-After', '5');
+              originalJson({ error: 'idempotency_store_unavailable', message: 'Could not durably record this request; safe to retry.' });
+            });
+          return res;
         }
       }
 

@@ -113,7 +113,7 @@ type AccountRecoveryService struct {
 }
 
 func NewAccountRecoveryService(db *sql.DB, emailSender EmailSender, smsSender SMSSender) *AccountRecoveryService {
-	return &AccountRecoveryService{
+	s := &AccountRecoveryService{
 		db:          db,
 		requests:    make(map[int64]*AccountRecoveryRequest),
 		auditLogs:   make([]*RecoveryAuditLog, 0),
@@ -121,6 +121,28 @@ func NewAccountRecoveryService(db *sql.DB, emailSender EmailSender, smsSender SM
 		emailSender: emailSender,
 		smsSender:   smsSender,
 	}
+	// R9: hydrate from Postgres so restarts never strand in-flight recoveries.
+	if db != nil {
+		if err := EnsureAuthStateTables(db); err != nil {
+			panic(fmt.Sprintf("auth recovery persistence unavailable: %v", err))
+		}
+		if loaded, err := loadRecoveryRequests(db); err == nil {
+			s.requests = loaded
+		}
+		if maxID, err := maxRecoveryID(db); err == nil {
+			s.idCounter = maxID + 1
+		}
+	}
+	return s
+}
+
+// persistRequest write-throughs a recovery request; security state must not
+// exist only in memory.
+func (s *AccountRecoveryService) persistRequest(r *AccountRecoveryRequest) error {
+	if s.db == nil {
+		return nil
+	}
+	return persistRecoveryRequest(s.db, r)
 }
 
 func GenerateRecoveryCode() string {
@@ -201,7 +223,14 @@ func (s *AccountRecoveryService) InitiateRecovery(params *InitiateRecoveryParams
 	}
 	s.idCounter++
 	s.requests[request.ID] = request
+	persistErr := s.persistRequest(request)
 	s.mu.Unlock()
+	if persistErr != nil {
+		s.mu.Lock()
+		delete(s.requests, request.ID)
+		s.mu.Unlock()
+		return &InitiateRecoveryResult{Success: false, Error: "recovery service unavailable, please retry"}
+	}
 
 	s.logRecoveryAction(request.ID, params.UserID, "request_initiated", nil, params.IPAddress, params.UserAgent, fmt.Sprintf(`{"recoveryMethod":"%s"}`, params.RecoveryMethod))
 
@@ -230,6 +259,9 @@ func (s *AccountRecoveryService) VerifyRecoveryCode(params *VerifyRecoveryCodePa
 		if req.UserID == params.UserID && req.Status == RecoveryStatusPending && req.ExpiresAt.After(now) {
 			if req.RecoveryCode == hashedCode {
 				req.Status = RecoveryStatusApproved
+				if err := s.persistRequest(req); err != nil {
+					return &VerifyRecoveryCodeResult{Success: false, Error: "recovery service unavailable, please retry"}
+				}
 
 				s.logRecoveryAction(req.ID, params.UserID, "code_verified", nil, params.IPAddress, params.UserAgent, "")
 
@@ -264,6 +296,9 @@ func (s *AccountRecoveryService) CompleteRecovery(requestID, userID int64) *Init
 	now := time.Now()
 	req.Status = RecoveryStatusCompleted
 	req.CompletedAt = &now
+	if err := s.persistRequest(req); err != nil {
+		return &InitiateRecoveryResult{Success: false, Error: "recovery service unavailable, please retry"}
+	}
 
 	s.logRecoveryAction(requestID, userID, "recovery_completed", nil, "", "", "")
 
@@ -303,6 +338,9 @@ func (s *AccountRecoveryService) ApproveRecoveryRequest(requestID, adminUserID i
 	req.ReviewedBy = &adminUserID
 	req.ReviewedAt = &now
 	req.ReviewNotes = notes
+	if err := s.persistRequest(req); err != nil {
+		return &InitiateRecoveryResult{Success: false, Error: "recovery service unavailable, please retry"}
+	}
 
 	s.logRecoveryAction(requestID, req.UserID, "admin_approved", &adminUserID, "", "", fmt.Sprintf(`{"notes":"%s"}`, notes))
 
@@ -329,6 +367,9 @@ func (s *AccountRecoveryService) RejectRecoveryRequest(requestID, adminUserID in
 	req.ReviewedBy = &adminUserID
 	req.ReviewedAt = &now
 	req.ReviewNotes = notes
+	if err := s.persistRequest(req); err != nil {
+		return &InitiateRecoveryResult{Success: false, Error: "recovery service unavailable, please retry"}
+	}
 
 	s.logRecoveryAction(requestID, req.UserID, "admin_rejected", &adminUserID, "", "", fmt.Sprintf(`{"notes":"%s"}`, notes))
 
@@ -348,6 +389,7 @@ func (s *AccountRecoveryService) CleanupExpiredRequests() int {
 	for _, req := range s.requests {
 		if req.Status == RecoveryStatusPending && now.After(req.ExpiresAt) {
 			req.Status = RecoveryStatusExpired
+			_ = s.persistRequest(req)
 			s.logRecoveryAction(req.ID, req.UserID, "request_expired", nil, "", "", "")
 			count++
 		}
@@ -381,7 +423,7 @@ func (s *AccountRecoveryService) GetUserRecoveryRequests(userID int64) []*Accoun
 }
 
 func (s *AccountRecoveryService) logRecoveryAction(requestID, userID int64, action string, performedBy *int64, ipAddress, userAgent, details string) {
-	s.auditLogs = append(s.auditLogs, &RecoveryAuditLog{
+	entry := &RecoveryAuditLog{
 		ID:          int64(len(s.auditLogs) + 1),
 		RequestID:   requestID,
 		UserID:      userID,
@@ -391,7 +433,11 @@ func (s *AccountRecoveryService) logRecoveryAction(requestID, userID int64, acti
 		UserAgent:   userAgent,
 		Details:     details,
 		PerformedAt: time.Now(),
-	})
+	}
+	s.auditLogs = append(s.auditLogs, entry)
+	if s.db != nil {
+		_ = persistRecoveryAudit(s.db, entry)
+	}
 }
 
 func (s *AccountRecoveryService) GetAuditLogs(requestID int64) []*RecoveryAuditLog {

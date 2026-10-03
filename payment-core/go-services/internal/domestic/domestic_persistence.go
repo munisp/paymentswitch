@@ -35,7 +35,7 @@ func (e *DomesticPaymentEngine) ensureSchema() error {
 	defer cancel()
 
 	const schema = `
-	CREATE TABLE IF NOT EXISTS domestic_payments (
+	CREATE TABLE IF NOT EXISTS go_domestic_payments (
 		id              TEXT PRIMARY KEY,
 		type            TEXT NOT NULL,
 		status          TEXT NOT NULL DEFAULT 'initiated',
@@ -70,8 +70,8 @@ func (e *DomesticPaymentEngine) ensureSchema() error {
 		created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 
-	CREATE INDEX IF NOT EXISTS idx_domestic_payments_status ON domestic_payments(status);
-	CREATE INDEX IF NOT EXISTS idx_domestic_payments_initiated ON domestic_payments(initiated_at DESC);
+	CREATE INDEX IF NOT EXISTS idx_domestic_payments_status ON go_domestic_payments(status);
+	CREATE INDEX IF NOT EXISTS idx_domestic_payments_initiated ON go_domestic_payments(initiated_at DESC);
 	CREATE INDEX IF NOT EXISTS idx_standing_orders_next ON standing_orders(next_run);
 	`
 	_, err := e.db.ExecContext(ctx, schema)
@@ -86,7 +86,7 @@ func (e *DomesticPaymentEngine) loadState() error {
 		sender_name, sender_bank, receiver_account, receiver_name, receiver_bank,
 		amount, currency, narration, nip_ref, session_id, channel, fee_amount,
 		metadata, initiated_at, completed_at, failed_at, failure_reason
-		FROM domestic_payments ORDER BY initiated_at DESC LIMIT 10000`)
+		FROM go_domestic_payments ORDER BY initiated_at DESC LIMIT 10000`)
 	if err != nil {
 		return err
 	}
@@ -132,7 +132,7 @@ func (e *DomesticPaymentEngine) persistPayment(p *DomesticPayment) {
 
 	meta, _ := json.Marshal(map[string]interface{}{})
 
-	e.db.ExecContext(ctx, `INSERT INTO domestic_payments
+	e.db.ExecContext(ctx, `INSERT INTO go_domestic_payments
 		(id, type, status, sender_account, sender_name, sender_bank,
 		 receiver_account, receiver_name, receiver_bank, amount, currency,
 		 narration, nip_ref, session_id, channel, fee_amount, metadata,

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -12,7 +13,11 @@ import (
 	"syscall"
 	"time"
 
+	gorillamux "github.com/gorilla/mux"
+	_ "github.com/lib/pq"
 	"github.com/payment-switch/go-services/internal/integration"
+	"github.com/payment-switch/go-services/internal/kyb"
+	"github.com/payment-switch/go-services/internal/national"
 	"github.com/payment-switch/go-services/pkg/middleware"
 )
 
@@ -65,6 +70,46 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(report)
 	})
+
+	// ---- KYB + NOC wiring (audit fix: previously dead handlers) ----
+	// Both require Postgres; without DATABASE_URL they stay unmounted rather
+	// than silently running on in-memory state that would lose KYB cases and
+	// kill-switch activations on restart.
+	if dbURL := os.Getenv("DATABASE_URL"); dbURL != "" {
+		if db, err := sql.Open("postgres", dbURL); err == nil {
+			db.SetMaxOpenConns(10)
+			db.SetConnMaxLifetime(5 * time.Minute)
+
+			// KYB verification API (Postgres-backed store)
+			if kybStore, err := kyb.NewPGKYBStore(db); err != nil {
+				log.Printf("[platform-service] KYB store unavailable, KYB API not mounted: %v", err)
+			} else {
+				ballerine := kyb.NewBallerineClient(nil) // defaults from env
+				docProcessor := kyb.NewDocumentProcessorClient("")
+				kybService := kyb.NewKYBService(ballerine, docProcessor, kybStore, kyb.LogKYBNotifier{})
+				kybHandler := kyb.NewKYBAPIHandler(kybService)
+				kybRouter := gorillamux.NewRouter()
+				kybHandler.RegisterRoutes(kybRouter)
+				mux.Handle("/api/v1/kyb/", kybRouter)
+				log.Printf("[platform-service] KYB API mounted at /api/v1/kyb/* (Postgres-backed)")
+			}
+
+			// NOC operations: kill switches, incidents, health (kill switch
+			// state is Postgres-backed and hydrated on boot)
+			noc := national.NewNOCOperationsCenter(db, nil, nil, &national.NOCConfig{
+				AlertWebhookURL:       os.Getenv("ALERT_WEBHOOK_URL"),
+				SlackWebhookURL:       os.Getenv("SLACK_WEBHOOK_URL"),
+				PagerDutyAPIKey:       os.Getenv("PAGERDUTY_API_KEY"),
+				EscalationTimeMinutes: 15,
+			})
+			national.NewNOCHandler(noc).RegisterRoutes(mux)
+			log.Printf("[platform-service] NOC API mounted at /api/v1/noc/* (kill switches Postgres-backed)")
+		} else {
+			log.Printf("[platform-service] DATABASE_URL set but connection failed: %v", err)
+		}
+	} else {
+		log.Printf("[platform-service] DATABASE_URL unset — KYB and NOC APIs not mounted (refusing in-memory state for regulatory data)")
+	}
 
 	// Seed data endpoint
 	mux.HandleFunc("/admin/seed", func(w http.ResponseWriter, r *http.Request) {

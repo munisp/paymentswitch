@@ -1,8 +1,95 @@
-import rateLimit from "express-rate-limit";
+import rateLimit, { type Store, type ClientRateLimitInfo } from "express-rate-limit";
 import { Request, Response } from "express";
+import Redis from "ioredis";
 import { eq } from "drizzle-orm";
 import { getDb } from "../db";
 import { apiCredentials } from "../../drizzle/schema";
+import { createChildLogger } from "../lib/logger";
+
+const log = createChildLogger("rateLimit");
+
+/**
+ * R13: shared Redis store for express-rate-limit. The default in-memory
+ * store loses all counters on restart and does not coordinate across
+ * replicas, letting clients burst past limits by hitting fresh processes.
+ *
+ * Behaviour:
+ *  - REDIS_URL set   → fixed-window counters in Redis (INCR + PEXPIRE), so
+ *                      limits survive restarts and are shared across replicas.
+ *  - REDIS_URL unset → production: fail closed (throw at first use);
+ *                      development: fall back to express-rate-limit's
+ *                      in-memory store with a loud warning.
+ */
+class RedisRateLimitStore implements Store {
+  localHits = new Map<string, { count: number; resetAt: number }>();
+  private redis: Redis | null = null;
+  private readonly keyPrefix: string;
+  private windowMs = 60_000;
+
+  constructor(prefix: string) {
+    this.keyPrefix = `rl:${prefix}:`;
+    const url = process.env.REDIS_URL?.trim();
+    if (url) {
+      this.redis = new Redis(url, {
+        lazyConnect: true,
+        maxRetriesPerRequest: 1,
+        enableOfflineQueue: false,
+      });
+      this.redis.on("error", (err) => log.error({ err }, "rate-limit Redis error"));
+    } else if (process.env.NODE_ENV === "production") {
+      throw new Error(
+        "FATAL: REDIS_URL is required in production for distributed rate limiting"
+      );
+    } else {
+      log.warn("REDIS_URL unset — using per-process in-memory rate limiting (development only)");
+    }
+  }
+
+  init(options: { windowMs: number }): void {
+    this.windowMs = options.windowMs;
+  }
+
+  async increment(key: string): Promise<ClientRateLimitInfo> {
+    if (this.redis) {
+      const redisKey = this.keyPrefix + key;
+      await this.redis.connect().catch(() => undefined);
+      const count = await this.redis.incr(redisKey);
+      if (count === 1) await this.redis.pexpire(redisKey, this.windowMs);
+      let ttl = await this.redis.pttl(redisKey);
+      if (ttl < 0) ttl = this.windowMs;
+      return { totalHits: count, resetTime: new Date(Date.now() + ttl) };
+    }
+    // Development fallback only
+    const now = Date.now();
+    const existing = this.localHits.get(key);
+    if (existing && existing.resetAt > now) {
+      existing.count++;
+      return { totalHits: existing.count, resetTime: new Date(existing.resetAt) };
+    }
+    const entry = { count: 1, resetAt: now + this.windowMs };
+    this.localHits.set(key, entry);
+    return { totalHits: 1, resetTime: new Date(entry.resetAt) };
+  }
+
+  async decrement(key: string): Promise<void> {
+    if (this.redis) {
+      await this.redis.decr(this.keyPrefix + key).catch(() => undefined);
+      return;
+    }
+    const existing = this.localHits.get(key);
+    if (existing && existing.count > 0) existing.count--;
+  }
+
+  async resetKey(key: string): Promise<void> {
+    if (this.redis) {
+      await this.redis.del(this.keyPrefix + key).catch(() => undefined);
+      return;
+    }
+    this.localHits.delete(key);
+  }
+}
+
+const sharedRateLimitStore = () => new RedisRateLimitStore("api");
 
 /**
  * Rate Limiting Middleware
@@ -22,6 +109,7 @@ export const generalRateLimiter = rateLimit({
     error: "Too many requests from this IP, please try again later.",
     retryAfter: "15 minutes",
   },
+  store: sharedRateLimitStore(),
   standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
   legacyHeaders: false, // Disable the `X-RateLimit-*` headers
   validate: false,
@@ -44,6 +132,7 @@ export const strictRateLimiter = rateLimit({
       "Too many requests to this sensitive endpoint, please try again later.",
     retryAfter: "15 minutes",
   },
+  store: sharedRateLimitStore(),
   standardHeaders: true,
   legacyHeaders: false,
 });
@@ -59,6 +148,7 @@ export const authRateLimiter = rateLimit({
     error: "Too many authentication attempts, please try again later.",
     retryAfter: "15 minutes",
   },
+  store: sharedRateLimitStore(),
   standardHeaders: true,
   legacyHeaders: false,
   skipSuccessfulRequests: true, // Don't count successful requests
@@ -75,6 +165,7 @@ export const exportRateLimiter = rateLimit({
     error: "Too many export requests, please try again later.",
     retryAfter: "1 hour",
   },
+  store: sharedRateLimitStore(),
   standardHeaders: true,
   legacyHeaders: false,
 });
@@ -90,6 +181,7 @@ export const webhookRateLimiter = rateLimit({
     error: "Webhook rate limit exceeded, please slow down.",
     retryAfter: "1 minute",
   },
+  store: sharedRateLimitStore(),
   standardHeaders: true,
   legacyHeaders: false,
 });
@@ -105,6 +197,7 @@ export const cryptoPaymentRateLimiter = rateLimit({
     error: "Too many payment requests, please try again later.",
     retryAfter: "15 minutes",
   },
+  store: sharedRateLimitStore(),
   standardHeaders: true,
   legacyHeaders: false,
 });
@@ -120,6 +213,7 @@ export const exchangeRateRateLimiter = rateLimit({
     error: "Too many rate queries, please try again later.",
     retryAfter: "15 minutes",
   },
+  store: sharedRateLimitStore(),
   standardHeaders: true,
   legacyHeaders: false,
 });
@@ -182,6 +276,7 @@ export function createApiKeyRateLimiter(options: ApiKeyRateLimitOptions) {
       // Normalize IPv6-mapped IPv4 addresses
       return ip.startsWith("::ffff:") ? ip.slice(7) : ip;
     },
+    store: sharedRateLimitStore(),
     validate: false,
     message: {
       error:

@@ -1,0 +1,18 @@
+# Copy this [profile.release] into every rust-services/*/Cargo.toml
+# and add jemalloc for allocation-heavy services:
+
+[profile.release]
+lto = "fat"                # whole-program optimisation
+codegen-units = 1          # best optimisation, slower compile — fine for CI
+panic = "abort"            # smaller binary, no unwinding tables
+strip = true               # no symbols in shipped binaries
+opt-level = 3
+debug = false
+
+# [dependencies]
+# [target.'cfg(not(target_env = "msvc"))'.dependencies]
+# jemallocator = "0.5"
+#
+# // main.rs
+# #[global_allocator]
+# static GLOBAL: jemallocator::Jemalloc = jemallocator::Jemalloc;

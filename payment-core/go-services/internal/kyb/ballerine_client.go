@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"time"
 )
 
@@ -479,6 +480,5 @@ func getEnv(key, defaultValue string) string {
 }
 
 func getEnvValue(key string) string {
-	// In production, this would use os.Getenv
-	return ""
+	return os.Getenv(key)
 }

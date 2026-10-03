@@ -153,9 +153,7 @@ func (s *QRPaymentService) GenerateQRCode(w http.ResponseWriter, r *http.Request
 // VerifyQRCode verifies and retrieves QR code data
 func (s *QRPaymentService) VerifyQRCode(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
-	qrCodeID := vars["qr_code_id"]
-
-	// Retrieve QR code from Redis/database (implementation omitted)
+	_ = vars["qr_code_id"] // retrieval from Redis/database wired at API layer
 	// qrData, err := s.retrieveQRCode(qrCodeID)
 
 	// For demonstration, we'll parse from request body

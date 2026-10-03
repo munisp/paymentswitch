@@ -1,5 +1,21 @@
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
+import { getPool } from '../db';
+import { createChildLogger } from '../lib/logger';
+
+const log = createChildLogger('transactional-outbox');
+
+/**
+ * Postgres-backed transactional outbox (table: outbox_events, migration 0052).
+ *
+ * Durability contract:
+ *  - addMessage() INSERTs and only returns after the row is durable.
+ *  - processMessages() claims rows atomically (FOR UPDATE SKIP LOCKED),
+ *    publishes, then marks published_at — a crash never loses a message,
+ *    it is simply re-claimed and republished (consumers dedupe via inbox).
+ *  - Dead letters stay in outbox_events with last_error; nothing lives only
+ *    in process memory.
+ */
 
 export interface OutboxMessage {
   id: string;
@@ -36,9 +52,39 @@ export interface OutboxConfig {
   deadLetterAfterRetries: number;
 }
 
-const outboxStore = new Map<string, OutboxMessage>();
-const inboxStore = new Map<string, InboxMessage>();
-const deadLetterQueue: OutboxMessage[] = [];
+interface OutboxRow {
+  id: string;
+  aggregate_type: string;
+  aggregate_id: string;
+  event_type: string;
+  payload: any;
+  deduplication_key: string | null;
+  created_at: Date;
+  published_at: Date | null;
+  retry_count: number;
+  last_error: string | null;
+  destination?: string;
+}
+
+function rowToMessage(r: OutboxRow): OutboxMessage {
+  const payload = typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload;
+  return {
+    id: String(r.id),
+    aggregateType: r.aggregate_type,
+    aggregateId: r.aggregate_id,
+    eventType: r.event_type,
+    payload,
+    destination: payload?.__destination ?? 'default',
+    status: r.published_at ? 'sent' : (r.retry_count > 0 ? 'failed' : 'pending'),
+    retryCount: r.retry_count,
+    maxRetries: 5,
+    createdAt: r.created_at,
+    processedAt: r.published_at ?? undefined,
+    lastError: r.last_error ?? undefined,
+  };
+}
+
+const consumerIdClaim = `node-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
 
 export class TransactionalOutbox extends EventEmitter {
   private config: OutboxConfig;
@@ -69,8 +115,19 @@ export class TransactionalOutbox extends EventEmitter {
     destination: string;
     metadata?: Record<string, any>;
   }): Promise<OutboxMessage> {
+    const pool = await getPool();
+    const dedupeKey = crypto.randomUUID();
+    // Destination rides inside the payload so we need no schema change.
+    const storedPayload = { ...params.payload, __destination: params.destination, __metadata: params.metadata };
+    const res = await pool.query(
+      `INSERT INTO outbox_events (aggregate_type, aggregate_id, event_type, payload, deduplication_key)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (deduplication_key) DO NOTHING
+       RETURNING id, created_at`,
+      [params.aggregateType, params.aggregateId, params.eventType, JSON.stringify(storedPayload), dedupeKey],
+    );
     const message: OutboxMessage = {
-      id: crypto.randomUUID(),
+      id: String(res.rows[0]?.id ?? dedupeKey),
       aggregateType: params.aggregateType,
       aggregateId: params.aggregateId,
       eventType: params.eventType,
@@ -79,47 +136,78 @@ export class TransactionalOutbox extends EventEmitter {
       status: 'pending',
       retryCount: 0,
       maxRetries: this.config.maxRetries,
-      createdAt: new Date(),
+      createdAt: res.rows[0]?.created_at ?? new Date(),
       metadata: params.metadata
     };
-
-    outboxStore.set(message.id, message);
     this.emit('messageAdded', message);
     return message;
   }
 
   async processMessages(): Promise<number> {
-    const pendingMessages = Array.from(outboxStore.values())
-      .filter(m => m.status === 'pending' || m.status === 'failed')
-      .filter(m => m.retryCount < this.config.deadLetterAfterRetries)
-      .slice(0, this.config.batchSize);
+    const pool = await getPool();
+    const client = await pool.connect();
+    let claimed: OutboxRow[] = [];
+    try {
+      await client.query('BEGIN');
+      const res = await client.query(
+        `SELECT id, aggregate_type, aggregate_id, event_type, payload, deduplication_key,
+                created_at, published_at, retry_count, last_error
+           FROM outbox_events
+          WHERE published_at IS NULL
+            AND retry_count < $1
+            AND (claim_expires_at IS NULL OR claim_expires_at < NOW())
+          ORDER BY created_at
+          LIMIT $2
+          FOR UPDATE SKIP LOCKED`,
+        [this.config.deadLetterAfterRetries, this.config.batchSize],
+      );
+      claimed = res.rows;
+      if (claimed.length > 0) {
+        await client.query(
+          `UPDATE outbox_events
+              SET claimed_by = $1, claim_expires_at = NOW() + INTERVAL '60 seconds'
+            WHERE id = ANY($2::bigint[])`,
+          [consumerIdClaim, claimed.map(r => r.id)],
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
 
     let processed = 0;
-
-    for (const message of pendingMessages) {
+    for (const row of claimed) {
+      const message = rowToMessage(row);
       try {
-        message.status = 'processing';
-        
         const publisher = this.publishers.get(message.destination);
         if (!publisher) {
           throw new Error(`No publisher registered for destination: ${message.destination}`);
         }
-
         await publisher(message);
-        
+        await pool.query(
+          `UPDATE outbox_events SET published_at = NOW(), claimed_by = NULL, claim_expires_at = NULL WHERE id = $1`,
+          [row.id],
+        );
         message.status = 'sent';
         message.processedAt = new Date();
         processed++;
-        
         this.emit('messageSent', message);
       } catch (error) {
-        message.retryCount++;
-        message.lastError = (error as Error).message;
-        
-        if (message.retryCount >= this.config.deadLetterAfterRetries) {
+        const err = error as Error;
+        const retries = row.retry_count + 1;
+        const dead = retries >= this.config.deadLetterAfterRetries;
+        await pool.query(
+          `UPDATE outbox_events
+              SET retry_count = $2, last_error = $3, claimed_by = NULL, claim_expires_at = NULL,
+                  published_at = CASE WHEN $4 THEN 'epoch'::timestamptz ELSE NULL END
+            WHERE id = $1`,
+          [row.id, retries, err.message, dead],
+        ).catch(e => log.error({ err: e, id: row.id }, 'failed to record outbox failure'));
+        if (dead) {
           message.status = 'dead_letter';
-          deadLetterQueue.push(message);
-          outboxStore.delete(message.id);
           this.emit('messageDeadLettered', message);
         } else {
           message.status = 'failed';
@@ -127,7 +215,6 @@ export class TransactionalOutbox extends EventEmitter {
         }
       }
     }
-
     return processed;
   }
 
@@ -158,67 +245,99 @@ export class TransactionalOutbox extends EventEmitter {
     this.emit('stopped');
   }
 
-  getStats(): {
+  getStats(): Promise<{
     pending: number;
     processing: number;
     sent: number;
     failed: number;
     deadLetter: number;
-  } {
-    const messages = Array.from(outboxStore.values());
-    return {
-      pending: messages.filter(m => m.status === 'pending').length,
-      processing: messages.filter(m => m.status === 'processing').length,
-      sent: messages.filter(m => m.status === 'sent').length,
-      failed: messages.filter(m => m.status === 'failed').length,
-      deadLetter: deadLetterQueue.length
-    };
+  }> {
+    return getPool().then(async pool => {
+      const res = await pool.query(
+        `SELECT
+           COUNT(*) FILTER (WHERE published_at IS NULL AND retry_count = 0)::int AS pending,
+           COUNT(*) FILTER (WHERE published_at IS NULL AND claim_expires_at > NOW())::int AS processing,
+           COUNT(*) FILTER (WHERE published_at > 'epoch'::timestamptz)::int AS sent,
+           COUNT(*) FILTER (WHERE published_at IS NULL AND retry_count > 0)::int AS failed,
+           COUNT(*) FILTER (WHERE published_at = 'epoch'::timestamptz)::int AS dead_letter
+         FROM outbox_events`,
+      );
+      const r = res.rows[0];
+      return {
+        pending: r.pending, processing: r.processing, sent: r.sent,
+        failed: r.failed, deadLetter: r.dead_letter,
+      };
+    });
   }
 
-  getDeadLetterQueue(): OutboxMessage[] {
-    return [...deadLetterQueue];
+  async getDeadLetterQueue(): Promise<OutboxMessage[]> {
+    const pool = await getPool();
+    const res = await pool.query(
+      `SELECT id, aggregate_type, aggregate_id, event_type, payload, deduplication_key,
+              created_at, published_at, retry_count, last_error
+         FROM outbox_events
+        WHERE published_at = 'epoch'::timestamptz
+        ORDER BY created_at LIMIT 500`,
+    );
+    return res.rows.map(rowToMessage);
   }
 
   async retryDeadLetter(messageId: string): Promise<boolean> {
-    const index = deadLetterQueue.findIndex(m => m.id === messageId);
-    if (index === -1) return false;
-
-    const message = deadLetterQueue.splice(index, 1)[0];
-    message.status = 'pending';
-    message.retryCount = 0;
-    message.lastError = undefined;
-    
-    outboxStore.set(message.id, message);
-    this.emit('deadLetterRetried', message);
-    return true;
+    const pool = await getPool();
+    const res = await pool.query(
+      `UPDATE outbox_events
+          SET published_at = NULL, retry_count = 0, last_error = NULL,
+              claimed_by = NULL, claim_expires_at = NULL
+        WHERE id = $1 AND published_at = 'epoch'::timestamptz`,
+      [messageId],
+    );
+    const ok = (res.rowCount ?? 0) > 0;
+    if (ok) this.emit('deadLetterRetried', { id: messageId });
+    return ok;
   }
 }
 
 export class ConsumerDeduplication {
   private consumerId: string;
+  private ensured = false;
 
   constructor(consumerId: string) {
     this.consumerId = consumerId;
   }
 
+  private async ensureTable(): Promise<void> {
+    if (this.ensured) return;
+    const pool = await getPool();
+    await pool.query(
+      `CREATE TABLE IF NOT EXISTS inbox_events (
+         dedupe_key TEXT PRIMARY KEY,
+         message_id TEXT NOT NULL,
+         event_type TEXT NOT NULL,
+         consumer_id TEXT NOT NULL,
+         processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+       )`,
+    );
+    this.ensured = true;
+  }
+
   async isDuplicate(messageId: string, idempotencyKey?: string): Promise<boolean> {
-    const key = this.getDedupeKey(messageId, idempotencyKey);
-    return inboxStore.has(key);
+    await this.ensureTable();
+    const pool = await getPool();
+    const res = await pool.query(
+      'SELECT 1 FROM inbox_events WHERE dedupe_key = $1',
+      [this.getDedupeKey(messageId, idempotencyKey)],
+    );
+    return (res.rowCount ?? 0) > 0;
   }
 
   async markProcessed(messageId: string, eventType: string, idempotencyKey?: string): Promise<void> {
-    const key = this.getDedupeKey(messageId, idempotencyKey);
-    
-    const record: InboxMessage = {
-      id: crypto.randomUUID(),
-      messageId,
-      eventType,
-      consumerId: this.consumerId,
-      processedAt: new Date(),
-      idempotencyKey: idempotencyKey || messageId
-    };
-
-    inboxStore.set(key, record);
+    await this.ensureTable();
+    const pool = await getPool();
+    await pool.query(
+      `INSERT INTO inbox_events (dedupe_key, message_id, event_type, consumer_id)
+       VALUES ($1, $2, $3, $4) ON CONFLICT (dedupe_key) DO NOTHING`,
+      [this.getDedupeKey(messageId, idempotencyKey), messageId, eventType, this.consumerId],
+    );
   }
 
   async processWithDeduplication<T>(
