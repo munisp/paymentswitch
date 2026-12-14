@@ -6,7 +6,7 @@ FROM node:22-alpine AS builder
 WORKDIR /app
 
 # Copy package files and patches
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .pnpmfile.cjs ./
 COPY patches ./patches
 
 # Install pnpm (exact version matching packageManager field) and dependencies
@@ -32,7 +32,7 @@ WORKDIR /app
 # then install pnpm and production dependencies only.
 RUN apk add --no-cache libxml2-utils && \
     corepack enable && corepack prepare pnpm@10.34.5 --activate
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .pnpmfile.cjs ./
 COPY patches ./patches
 RUN pnpm install --frozen-lockfile --prod
 
