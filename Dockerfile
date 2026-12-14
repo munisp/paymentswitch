@@ -6,12 +6,12 @@ FROM node:22-alpine AS builder
 WORKDIR /app
 
 # Copy package files and patches
-COPY package.json pnpm-lock.yaml ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY patches ./patches
 
 # Install pnpm (exact version matching packageManager field) and dependencies
-RUN corepack enable && corepack prepare pnpm@10.4.1 --activate
-RUN pnpm install
+RUN corepack enable && corepack prepare pnpm@10.34.5 --activate
+RUN pnpm install --frozen-lockfile
 
 # Copy all source
 COPY client ./client
@@ -31,10 +31,10 @@ WORKDIR /app
 # Install the XSD validator required for fail-closed ISO 20022 certification checks,
 # then install pnpm and production dependencies only.
 RUN apk add --no-cache libxml2-utils && \
-    corepack enable && corepack prepare pnpm@10.4.1 --activate
-COPY package.json pnpm-lock.yaml ./
+    corepack enable && corepack prepare pnpm@10.34.5 --activate
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY patches ./patches
-RUN pnpm install --prod
+RUN pnpm install --frozen-lockfile --prod
 
 # Copy built assets from builder (dist/ contains both server bundle and public/ frontend)
 COPY --from=builder /app/dist ./dist

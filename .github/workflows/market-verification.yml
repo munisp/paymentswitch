@@ -1,0 +1,38 @@
+name: Market verification
+on:
+  push:
+    branches: [main, fix/multi-market-readiness-20261214]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: payment-core/go-services/go.mod
+          cache-dependency-path: payment-core/go-services/go.sum
+      - name: Verify settlement and ledger boundaries
+        run: |
+          python -m pip install asyncpg==0.30.0 httpx==0.28.1
+          python -m unittest payment-core/services/settlement/test_reconciliation_worker.py
+          python scripts/assurance/validate_multilanguage_settlement_contract.py
+          (cd payment-core/go-services && go test ./internal/mojaloop/... ./pkg/ledger/... ./internal/reconciliation/... ./internal/tigerbeetle/...)
+          cargo test --lib --manifest-path payment-core/rust-services/outbound-ledger/Cargo.toml
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Build local image and check runtime user
+        run: |
+          docker build -t local-check:ci .
+          user=$(docker inspect -f '{{.Config.User}}' local-check:ci)
+          test -n "$user" && test "$user" != root && test "$user" != 0

@@ -60,6 +60,9 @@ jobs:
         working-directory: payment-core/rust-services/outbound-ledger
         run: cargo test --lib
 
+      - name: Install reconciliation test dependencies
+        run: python -m pip install asyncpg==0.30.0 httpx==0.28.1
+
       - name: Verify Python settlement and reconciliation controls
         run: |
           python -m py_compile \

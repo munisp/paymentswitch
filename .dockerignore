@@ -1,0 +1,14 @@
+
+.git
+.github
+**/.env
+**/.env.*
+**/node_modules
+**/.pnpm-store
+**/__pycache__
+**/.venv
+**/target
+**/.git
+**/*.log
+**/*.tsbuildinfo
+/dist
